@@ -132,56 +132,112 @@ export default function App() {
     return headers;
   };
 
-  // Helper to safely execute and parse API calls without throwing on HTML/text errors
+  // Helper to safely parse API responses without leaking raw HTML error pages
+  const parseApiResponse = async (
+    res: Response
+  ): Promise<{ ok: boolean; data?: any; error?: string; isAuthError?: boolean; status?: number }> => {
+    const text = await res.text();
+    let parsedJson: any = null;
+    try {
+      parsedJson = JSON.parse(text);
+    } catch {
+      // Not valid JSON
+    }
+
+    if (res.ok && parsedJson) {
+      return { ok: true, data: parsedJson, status: res.status };
+    }
+
+    if (res.status === 413) {
+      return {
+        ok: false,
+        status: 413,
+        error: '單一音訊片段容量過大 (HTTP 413)，請將「音訊切割單位長度」調小（建議 3～5 分鐘）後再試。',
+        isAuthError: false,
+      };
+    }
+
+    const statusText = res.statusText ? ` ${res.statusText}` : '';
+    const fallbackStatusMsg = `伺服器回應錯誤 (${res.status}${statusText})`;
+    const rawError = parsedJson?.error || parsedJson?.message;
+    const isHtml = text.trimStart().startsWith('<');
+    const errorMessage =
+      rawError ||
+      (text && !isHtml ? text : fallbackStatusMsg) ||
+      '請求失敗';
+
+    const isAuthError =
+      parsedJson?.isAuthError ||
+      res.status === 403 ||
+      res.status === 401 ||
+      errorMessage.includes('API_KEY_SERVICE_BLOCKED') ||
+      errorMessage.includes('PERMISSION_DENIED') ||
+      errorMessage.includes('API key') ||
+      errorMessage.includes('金鑰');
+
+    return {
+      ok: false,
+      error: errorMessage,
+      isAuthError,
+      status: res.status,
+    };
+  };
+
+  // Helper to safely execute and parse JSON API calls without throwing on HTML/text errors
   const safeApiPost = async (
     endpoint: string,
     body: any
-  ): Promise<{ ok: boolean; data?: any; error?: string; isAuthError?: boolean }> => {
+  ): Promise<{ ok: boolean; data?: any; error?: string; isAuthError?: boolean; status?: number }> => {
     try {
       const res = await fetch(endpoint, {
         method: 'POST',
         headers: getRequestHeaders(),
         body: JSON.stringify(body),
       });
-
-      const text = await res.text();
-      let parsedJson: any = null;
-      try {
-        parsedJson = JSON.parse(text);
-      } catch {
-        // Not valid JSON
-      }
-
-      if (res.ok && parsedJson) {
-        return { ok: true, data: parsedJson };
-      }
-
-      const statusText = res.statusText ? ` ${res.statusText}` : '';
-      const fallbackStatusMsg = `伺服器回應錯誤 (${res.status}${statusText})`;
-      const rawError = parsedJson?.error || parsedJson?.message;
-      const errorMessage =
-        rawError ||
-        (text && !text.startsWith('<') ? text : fallbackStatusMsg) ||
-        '請求失敗';
-
-      const isAuthError =
-        parsedJson?.isAuthError ||
-        res.status === 403 ||
-        res.status === 401 ||
-        errorMessage.includes('API_KEY_SERVICE_BLOCKED') ||
-        errorMessage.includes('PERMISSION_DENIED') ||
-        errorMessage.includes('API key') ||
-        errorMessage.includes('金鑰');
-
-      return {
-        ok: false,
-        error: errorMessage,
-        isAuthError,
-      };
+      return await parseApiResponse(res);
     } catch (err: any) {
       return {
         ok: false,
         error: err.message || '無法連線至後端伺服器，請稍後再試。',
+        isAuthError: false,
+      };
+    }
+  };
+
+  // Helper to upload raw binary audio Blob directly (avoids +33% Base64 JSON bloat and 413 errors)
+  const safeApiPostAudio = async (
+    audioBlob: Blob,
+    params: {
+      mimeType: string;
+      languageHint?: string;
+      offsetSeconds?: number;
+      audioDuration?: number;
+      generateSummary?: boolean;
+      fileName?: string;
+    }
+  ): Promise<{ ok: boolean; data?: any; error?: string; isAuthError?: boolean; status?: number }> => {
+    try {
+      const qs = new URLSearchParams();
+      if (params.mimeType) qs.set('mimeType', params.mimeType);
+      if (params.languageHint) qs.set('languageHint', params.languageHint);
+      if (typeof params.offsetSeconds === 'number') qs.set('offsetSeconds', String(params.offsetSeconds));
+      if (typeof params.audioDuration === 'number') qs.set('audioDuration', String(params.audioDuration));
+      if (typeof params.generateSummary === 'boolean') qs.set('generateSummary', String(params.generateSummary));
+      if (params.fileName) qs.set('fileName', params.fileName);
+
+      const headers = getRequestHeaders();
+      headers['Content-Type'] = 'application/octet-stream';
+
+      const res = await fetch(`/api/transcribe?${qs.toString()}`, {
+        method: 'POST',
+        headers,
+        body: audioBlob,
+      });
+      return await parseApiResponse(res);
+    } catch (err: any) {
+      return {
+        ok: false,
+        error: err.message || '音訊上傳失敗或網路中斷，請稍後再試。',
         isAuthError: false,
       };
     }
@@ -412,8 +468,7 @@ export default function App() {
 
           while (chunkAttempt < maxChunkAttempts) {
             chunkAttempt++;
-            apiResult = await safeApiPost('/api/transcribe', {
-              audioBase64: slice.base64,
+            apiResult = await safeApiPostAudio(slice.blob, {
               mimeType: 'audio/wav',
               languageHint,
               offsetSeconds: slice.startSec,
@@ -428,7 +483,11 @@ export default function App() {
 
             if (apiResult.isAuthError) {
               setIsApiSettingsOpen(true);
-              throw new Error(`片段 ${i + 1} 授權未通過: ${apiResult.error || '請確認 API 金鑰是否有效且具備 Generative Language API 權限'}`);
+              throw new Error(`片段 ${i + 1} 授權未通過: ${apiResult.error || '請確認 API 金鑰是否有效且具備存取權限'}`);
+            }
+
+            if (apiResult.status === 413) {
+              throw new Error(`片段 ${i + 1} 轉錄失敗: ${apiResult.error}`);
             }
 
             if (chunkAttempt < maxChunkAttempts) {
@@ -472,12 +531,11 @@ export default function App() {
 
         updateStep('transcribe', 'completed', `全體 ${slices.length} 個片段轉錄完成`);
       } else {
-        // Single chunk process with audio optimization (downsamples to 16kHz mono WAV if uncompressed)
+        // Single chunk process with binary upload & audio optimization
         updateStep('transcribe', 'in_progress', 'Gemini Transcribe 正在進行語音轉錄...');
         const optimized = await optimizeAudioFile(workingAudioFile);
 
-        const apiResult = await safeApiPost('/api/transcribe', {
-          audioBase64: optimized.base64,
+        const apiResult = await safeApiPostAudio(optimized.blob, {
           mimeType: optimized.mimeType,
           languageHint,
           offsetSeconds: 0,

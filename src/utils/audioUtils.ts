@@ -347,17 +347,30 @@ function encodeMonoAudioBufferToWav(audioBuffer: AudioBuffer): Blob {
 }
 
 /**
- * Resamples an AudioBuffer slice to 16kHz Mono 16-bit PCM WAV Blob.
- * 16kHz Mono uses only 32KB/sec (1.92 MB / min), ensuring zero 413 payload errors.
+ * Choose a safe mono 16-bit PCM WAV sample rate so every audio payload stays <= 14.4 MB raw
+ * (<= 19.2 MB base64, safely under both Cloud Run 32 MB and Gemini 20 MB inlineData limits).
+ * - <= 7 min (420s): 16,000 Hz (<= 13.4 MB)
+ * - 7 ~ 9.3 min (560s): 12,000 Hz (<= 13.4 MB)
+ * - 9.3 ~ 15 min (900s): 8,000 Hz (<= 14.4 MB)
+ */
+export function getSafeWavSampleRate(durationSec: number): number {
+  if (durationSec <= 420) return 16000;
+  if (durationSec <= 560) return 12000;
+  return 8000;
+}
+
+/**
+ * Resamples an AudioBuffer slice to Mono 16-bit PCM WAV Blob using an adaptive safe sample rate.
  */
 export async function audioBufferTo16kMonoWavBlob(
   sourceBuffer: AudioBuffer,
   startSec = 0,
   endSec = sourceBuffer.duration,
-  targetSampleRate = 16000
+  targetSampleRate?: number
 ): Promise<Blob> {
   const duration = Math.max(0.1, endSec - startSec);
-  const targetLength = Math.ceil(duration * targetSampleRate);
+  const resolvedSampleRate = targetSampleRate ?? getSafeWavSampleRate(duration);
+  const targetLength = Math.ceil(duration * resolvedSampleRate);
 
   const OfflineCtxClass =
     window.OfflineAudioContext ||
@@ -365,7 +378,7 @@ export async function audioBufferTo16kMonoWavBlob(
 
   if (OfflineCtxClass) {
     try {
-      const offlineCtx = new OfflineCtxClass(1, targetLength, targetSampleRate);
+      const offlineCtx = new OfflineCtxClass(1, targetLength, resolvedSampleRate);
       const bufferSource = offlineCtx.createBufferSource();
       bufferSource.buffer = sourceBuffer;
 
@@ -386,14 +399,14 @@ export async function audioBufferTo16kMonoWavBlob(
   const startSample = Math.floor(startSec * srcSampleRate);
   const endSample = Math.min(Math.floor(endSec * srcSampleRate), sourceBuffer.length);
   const srcFrameCount = endSample - startSample;
-  const resampledLength = Math.ceil((srcFrameCount / srcSampleRate) * targetSampleRate);
+  const resampledLength = Math.ceil((srcFrameCount / srcSampleRate) * resolvedSampleRate);
 
   const AudioContextClass = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
   const ctx = new AudioContextClass();
-  const resampledBuffer = ctx.createBuffer(1, resampledLength, targetSampleRate);
+  const resampledBuffer = ctx.createBuffer(1, resampledLength, resolvedSampleRate);
   const channelData = resampledBuffer.getChannelData(0);
 
-  const ratio = srcSampleRate / targetSampleRate;
+  const ratio = srcSampleRate / resolvedSampleRate;
   for (let i = 0; i < resampledLength; i++) {
     const srcIndex = Math.floor(startSample + i * ratio);
     if (srcIndex < sourceBuffer.length) {
@@ -443,18 +456,18 @@ export async function extractAudioFromVideo(
 }
 
 /**
- * Optimizes an uploaded audio or video file by downsampling to 16kHz mono WAV if it is large,
- * preventing 413 Entity Too Large errors.
+ * Optimizes an uploaded audio or video file for upload, keeping raw payload <= 14.4 MB
+ * to prevent 413 Request Entity Too Large errors.
  */
 export async function optimizeAudioFile(
   file: File | Blob
-): Promise<{ blob: Blob; base64: string; mimeType: string; duration?: number }> {
+): Promise<{ blob: Blob; base64?: string; mimeType: string; duration?: number }> {
   const isVideo = isVideoFile(file);
+  const isUncompressedWav = file.type === 'audio/wav' || file.type === 'audio/x-wav';
 
-  // If smaller than 5MB and already a standard compressed audio format (not video, not uncompressed wav)
-  if (!isVideo && file.size <= 5 * 1024 * 1024 && file.type && file.type !== 'audio/wav') {
-    const base64 = await fileToBase64(file);
-    return { blob: file, base64, mimeType: file.type || 'audio/mp3' };
+  // Keep already-compressed audio files <= 14 MB as-is (do NOT inflate MP3/M4A into larger WAV!)
+  if (!isVideo && !isUncompressedWav && file.size <= 14 * 1024 * 1024 && file.type) {
+    return { blob: file, mimeType: file.type || 'audio/mp3' };
   }
 
   try {
@@ -463,14 +476,13 @@ export async function optimizeAudioFile(
     const audioCtx = new AudioContextClass();
     const decoded = await audioCtx.decodeAudioData(arrayBuffer);
     const duration = decoded.duration;
-    const optimizedBlob = await audioBufferTo16kMonoWavBlob(decoded, 0, duration, 16000);
-    const base64 = await fileToBase64(optimizedBlob);
+    const targetRate = getSafeWavSampleRate(duration);
+    const optimizedBlob = await audioBufferTo16kMonoWavBlob(decoded, 0, duration, targetRate);
     await audioCtx.close().catch(() => {});
-    return { blob: optimizedBlob, base64, mimeType: 'audio/wav', duration };
+    return { blob: optimizedBlob, mimeType: 'audio/wav', duration };
   } catch (err) {
     console.warn('Direct audio/video decode fallback:', err);
-    const base64 = await fileToBase64(file);
-    return { blob: file, base64, mimeType: isVideo ? 'audio/mp4' : (file.type || 'audio/mp3') };
+    return { blob: file, mimeType: isVideo ? 'audio/mp4' : (file.type || 'audio/mp3') };
   }
 }
 
@@ -531,40 +543,42 @@ export interface AudioChunkSlice {
   endSec: number;
   duration: number;
   blob: Blob;
-  base64: string;
+  base64?: string;
 }
 
 /**
- * Split a long audio file into high-quality 16kHz mono chunks (e.g. 3 minutes each)
+ * Split a long audio file into safe mono WAV chunks (auto-adapting sample rate 16kHz/12kHz/8kHz
+ * so every chunk up to 15 minutes stays strictly <= 14.4 MB raw binary).
  */
 export async function sliceAudioFile(
   file: File | Blob,
-  chunkDurationSec = 180, // 3 mins per chunk (16kHz mono = ~5.7MB WAV, perfectly under 20MB limit)
+  chunkDurationSec = 180,
   onProgress?: (percent: number, currentChunk: number, totalChunks: number) => void
 ): Promise<AudioChunkSlice[]> {
   const arrayBuffer = await file.arrayBuffer();
   const AudioContextClass = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
   const audioCtx = new AudioContextClass();
-  
+
   const decoded = await audioCtx.decodeAudioData(arrayBuffer);
   const totalDuration = decoded.duration;
-  const totalChunks = Math.max(1, Math.ceil(totalDuration / chunkDurationSec));
+  const safeChunkSec = Math.max(30, Math.min(900, chunkDurationSec));
+  const totalChunks = Math.max(1, Math.ceil(totalDuration / safeChunkSec));
 
   const slices: AudioChunkSlice[] = [];
 
   for (let i = 0; i < totalChunks; i++) {
-    const startSec = i * chunkDurationSec;
-    const endSec = Math.min((i + 1) * chunkDurationSec, totalDuration);
-    const chunkWavBlob = await audioBufferTo16kMonoWavBlob(decoded, startSec, endSec, 16000);
-    const base64 = await fileToBase64(chunkWavBlob);
+    const startSec = i * safeChunkSec;
+    const endSec = Math.min((i + 1) * safeChunkSec, totalDuration);
+    const sliceDuration = endSec - startSec;
+    const targetSampleRate = getSafeWavSampleRate(sliceDuration);
+    const chunkWavBlob = await audioBufferTo16kMonoWavBlob(decoded, startSec, endSec, targetSampleRate);
 
     slices.push({
       index: i,
       startSec,
       endSec,
-      duration: endSec - startSec,
+      duration: sliceDuration,
       blob: chunkWavBlob,
-      base64,
     });
 
     if (onProgress) {

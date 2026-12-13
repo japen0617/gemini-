@@ -48,9 +48,10 @@ function convertSummaryToTrad(sum: any): any {
 const app = express();
 const PORT = 3000;
 
-// Increase JSON payload limit for audio files (up to 100MB)
+// Increase JSON & binary payload limits for audio files
 app.use(express.json({ limit: '100mb' }));
 app.use(express.urlencoded({ extended: true, limit: '100mb' }));
+app.use(express.raw({ type: 'application/octet-stream', limit: '30mb' }));
 
 // Interface for Platform Options
 interface PlatformConfig {
@@ -118,26 +119,24 @@ function createGenAIClient(config: PlatformConfig): { client: GoogleGenAI; platf
   let client: GoogleGenAI;
 
   if (activePlatform === 'agent_platform') {
-    const isGlobal = gcpLocation === 'global';
-    endpointUrl = customEndpoint || (isGlobal ? 'https://aiplatform.googleapis.com' : `https://${gcpLocation}-aiplatform.googleapis.com`);
     if (gcpProjectId) {
+      const loc = gcpLocation || 'global';
+      const isGlobal = loc === 'global';
+      endpointUrl = customEndpoint || (isGlobal ? 'https://aiplatform.googleapis.com' : `https://${loc}-aiplatform.googleapis.com`);
       client = new GoogleGenAI({
         vertexai: true,
         project: gcpProjectId,
-        location: gcpLocation || 'us-central1',
+        location: loc,
         apiKey: resolvedKey,
-      });
-    } else if (customEndpoint) {
-      client = new GoogleGenAI({
-        apiKey: resolvedKey,
-        httpOptions: {
-          baseUrl: customEndpoint,
-        },
+        ...(customEndpoint ? { httpOptions: { baseUrl: customEndpoint } } : {}),
       });
     } else {
-      // Without project ID, default to direct GoogleGenAI client
+      // Agent Platform / Vertex AI Express Mode: API key only (no project ID or location required)
+      endpointUrl = customEndpoint || 'https://aiplatform.googleapis.com';
       client = new GoogleGenAI({
+        vertexai: true,
         apiKey: resolvedKey,
+        ...(customEndpoint ? { httpOptions: { baseUrl: customEndpoint } } : {}),
       });
     }
   } else {
@@ -698,26 +697,48 @@ app.get('/api/health', (req, res) => {
  */
 app.post('/api/transcribe', async (req, res) => {
   try {
-    const {
-      audioBase64,
-      mimeType = 'audio/mp3',
-      languageHint,
-      offsetSeconds = 0,
-      generateSummary = true,
-      audioDuration = 0,
-      fileName,
-      sampleType,
-    } = req.body;
+    const isBinaryUpload = Buffer.isBuffer(req.body);
+    let audioBase64: string | undefined;
+    let mimeType = 'audio/mp3';
+    let languageHint: string | undefined;
+    let offsetSeconds = 0;
+    let generateSummary = true;
+    let audioDuration = 0;
+    let fileName: string | undefined;
+    let sampleType: string | undefined;
+
+    if (isBinaryUpload) {
+      const q = req.query;
+      audioBase64 = (req.body as Buffer).toString('base64');
+      mimeType = typeof q.mimeType === 'string' && q.mimeType ? q.mimeType : 'audio/wav';
+      languageHint = typeof q.languageHint === 'string' && q.languageHint ? q.languageHint : undefined;
+      offsetSeconds = Number(q.offsetSeconds) || 0;
+      generateSummary = q.generateSummary !== 'false';
+      audioDuration = Number(q.audioDuration) || 0;
+      fileName = typeof q.fileName === 'string' && q.fileName ? q.fileName : undefined;
+      sampleType = typeof q.sampleType === 'string' && q.sampleType ? q.sampleType : undefined;
+    } else {
+      ({
+        audioBase64,
+        mimeType = 'audio/mp3',
+        languageHint,
+        offsetSeconds = 0,
+        generateSummary = true,
+        audioDuration = 0,
+        fileName,
+        sampleType,
+      } = req.body || {});
+    }
 
     const sampleMatch = matchSamplePreset(fileName, sampleType);
 
     if (!audioBase64 && !sampleMatch) {
-      return res.status(400).json({ error: 'Missing audioBase64 payload.' });
+      return res.status(400).json({ error: 'Missing audio payload.' });
     }
 
     const customKey = getCustomApiKey(req);
     const timeOffset = Number(offsetSeconds) || 0;
-    const estimatedDuration = audioDuration > 0 ? audioDuration : (sampleMatch?.duration || 60);
+    const estimatedDuration = Number(audioDuration) > 0 ? Number(audioDuration) : (sampleMatch?.duration || 60);
 
     // If using sample preset and no custom key is specified, serve benchmark preset directly
     if (sampleMatch && !customKey) {
@@ -733,10 +754,12 @@ app.post('/api/transcribe', async (req, res) => {
 
     // Clean base64 string if data URL prefix exists
     let cleanBase64 = String(audioBase64 || '');
-    if (cleanBase64.includes(',')) {
-      cleanBase64 = cleanBase64.split(',')[1];
+    if (!isBinaryUpload) {
+      if (cleanBase64.includes(',')) {
+        cleanBase64 = cleanBase64.split(',')[1];
+      }
+      cleanBase64 = cleanBase64.replace(/\s+/g, '');
     }
-    cleanBase64 = cleanBase64.replace(/\s+/g, '');
 
     // Normalize mimeType
     let normalizedMime = mimeType || 'audio/mp3';
@@ -1479,41 +1502,121 @@ app.post('/api/validate-key', async (req, res) => {
       agentPlatformKey: targetPlatform === 'agent_platform' ? cleanKey : undefined,
       platform: targetPlatform,
       gcpProjectId: gcpProjectId ? String(gcpProjectId).trim() : undefined,
-      gcpLocation: gcpLocation || 'us-central1',
+      gcpLocation: gcpProjectId ? (gcpLocation || 'global') : undefined,
       customEndpoint: customEndpoint ? String(customEndpoint).trim() : undefined,
     });
     const testModels = getPlatformModels(activePlatform);
 
     // Probe the target platform
+    const isAuthFailure = (err: any) => {
+      const msg = err?.message || '';
+      if (msg.includes('API keys are not supported by this API')) {
+        return false; // Method-level OAuth requirement (e.g., models.get on Vertex), not an invalid API key
+      }
+      return (
+        err?.status === 401 ||
+        err?.status === 403 ||
+        msg.includes('API_KEY_INVALID') ||
+        msg.includes('API key not valid') ||
+        msg.includes('ACCESS_TOKEN_TYPE_UNSUPPORTED') ||
+        msg.includes('UNAUTHENTICATED') ||
+        msg.includes('PERMISSION_DENIED') ||
+        msg.includes('API_KEY_SERVICE_BLOCKED')
+      );
+    };
+
+    const isQuotaOnly = (err: any) => {
+      const msg = err?.message || '';
+      return err?.status === 429 || err?.status === 'RESOURCE_EXHAUSTED' || msg.includes('RESOURCE_EXHAUSTED') || msg.includes('quota');
+    };
+
     if (activePlatform === 'gemini_api') {
-      try {
-        await testAI.models.get({ model: testModels.transcribe });
-      } catch (probeErr: any) {
-        // If transcribe model lookup gives 404 on get, try fallback general model to verify key authentication
-        if (
-          probeErr?.status !== 401 &&
-          probeErr?.status !== 403 &&
-          !probeErr?.message?.includes('API_KEY_INVALID') &&
-          !probeErr?.message?.includes('UNAUTHENTICATED') &&
-          !probeErr?.message?.includes('PERMISSION_DENIED')
-        ) {
-          try {
-            await testAI.models.get({ model: 'gemini-3.8-flash' });
-          } catch {
+      const aiStudioProbeModels = [
+        testModels.transcribe,
+        ...FLASH_CASCADE_MODELS,
+        'gemini-4-hydrogen',
+      ];
+      let verified = false;
+      let lastProbeErr: any = null;
+
+      for (const probeModel of aiStudioProbeModels) {
+        try {
+          await testAI.models.get({ model: probeModel });
+          verified = true;
+          break;
+        } catch (probeErr: any) {
+          lastProbeErr = probeErr;
+          if (isAuthFailure(probeErr)) {
             throw probeErr;
           }
-        } else {
-          throw probeErr;
+          if (isQuotaOnly(probeErr)) {
+            verified = true;
+            break;
+          }
         }
       }
+
+      if (!verified) {
+        throw lastProbeErr;
+      }
     } else {
-      // For Agent Platform: probe endpoint
-      try {
-        await testAI.models.get({ model: testModels.transcribe });
-      } catch (probeErr: any) {
-        if (probeErr?.status === 404 || probeErr?.message?.includes('404')) {
-          throw probeErr;
+      // For Agent Platform (Vertex AI Express Mode / API Key):
+      // IMPORTANT: ModelGardenService.GetPublisherModel (models.get) ALWAYS returns 401 "API keys are not supported" on aiplatform.googleapis.com.
+      // Instead, verify authentication directly against API-key-enabled endpoints: countTokens first (fast & zero generation cost), then minimal generateContent.
+      const agentProbeModels = [
+        ...FLASH_CASCADE_MODELS,
+        'gemini-4-hydrogen',
+        testModels.transcribe,
+        'gemini-3.5-transcribe',
+      ];
+      let verified = false;
+      let lastProbeErr: any = null;
+
+      for (const probeModel of agentProbeModels) {
+        try {
+          await testAI.models.countTokens({
+            model: probeModel,
+            contents: 'ping',
+          });
+          verified = true;
+          break;
+        } catch (countErr: any) {
+          lastProbeErr = countErr;
+          if (isAuthFailure(countErr)) {
+            throw countErr;
+          }
+          if (isQuotaOnly(countErr)) {
+            verified = true;
+            break;
+          }
         }
+      }
+
+      // If countTokens wasn't supported by the endpoint/proxy, verify with a minimal generateContent ping
+      if (!verified) {
+        for (const probeModel of [...FLASH_CASCADE_MODELS, 'gemini-4-hydrogen']) {
+          try {
+            await testAI.models.generateContent({
+              model: probeModel,
+              contents: 'ok',
+            });
+            verified = true;
+            break;
+          } catch (genProbeErr: any) {
+            lastProbeErr = genProbeErr;
+            if (isAuthFailure(genProbeErr)) {
+              throw genProbeErr;
+            }
+            if (isQuotaOnly(genProbeErr)) {
+              verified = true;
+              break;
+            }
+          }
+        }
+      }
+
+      if (!verified) {
+        throw lastProbeErr;
       }
     }
 
@@ -1522,8 +1625,8 @@ app.post('/api/validate-key', async (req, res) => {
     let label = 'Google AI Studio (Gemini 3.5 Transcribe)';
     if (activePlatform === 'agent_platform') {
       label = gcpProjectId
-        ? `Agent Platform (Gemini 3.5 Transcribe Preview) [專案: ${gcpProjectId} (${gcpLocation})]`
-        : `Agent Platform (Gemini 3.5 Transcribe Preview) [區域: ${gcpLocation}]`;
+        ? `Agent Platform (Gemini 3.5 Transcribe Preview) [專案: ${gcpProjectId} (${gcpLocation || 'global'})]`
+        : `Agent Platform (Gemini 3.5 Transcribe Preview) [API Key 直連]`;
     }
 
     const keySourceText = hasCustomKey ? '自訂金鑰' : '系統預設金鑰';
@@ -1559,19 +1662,20 @@ app.post('/api/validate-key', async (req, res) => {
         error:
           targetPlatform === 'gemini_api'
             ? 'Google AI Studio API Key 驗證未通過，請確認金鑰是否完整貼上且具有存取權限。'
-            : 'Agent Platform 憑證無效或過期，請確認授權 Token。',
+            : 'Agent Platform API Key 驗證未通過或已過期，請確認金鑰是否正確且已開通權限。',
       });
     }
 
     if (errorMsg.includes('RESOURCE_EXHAUSTED') || errorMsg.includes('quota') || status === 'RESOURCE_EXHAUSTED' || status === 429) {
+      const isAgent = targetPlatform === 'agent_platform';
       return res.json({
         valid: true,
-        platform: 'gemini_api',
-        detectedType: 'gemini_api',
-        label: 'Google AI Studio Key (已達速率限制)',
-        endpointUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        platform: isAgent ? 'agent_platform' : 'gemini_api',
+        detectedType: isAgent ? 'agent_platform' : 'gemini_api',
+        label: isAgent ? 'Agent Platform Key (已達速率限制)' : 'Google AI Studio Key (已達速率限制)',
+        endpointUrl: isAgent ? 'https://aiplatform.googleapis.com' : 'https://generativelanguage.googleapis.com/v1beta',
         latencyMs,
-        message: '金鑰格式正確且端點已連通，但目前該帳號已達 RPM 或免費用量限制，稍後或正式執行時可自動重試。',
+        message: '金鑰格式正確且端點已連通，但目前該帳號已達 RPM 或用量限制，稍後或正式執行時可自動重試。',
         testedAt: new Date().toISOString(),
       });
     }
@@ -1581,7 +1685,14 @@ app.post('/api/validate-key', async (req, res) => {
         return res.json({
           valid: false,
           latencyMs,
-          error: `Vertex AI 端點 404 (Not Found)：請確認已填寫「GCP 專案 ID」且部署區域正確（建議選擇 global 或 us-central1）。若要使用 Google AI Studio 端點，請切換至「Google AI Studio」分頁進行驗證。`,
+          error: `Agent Platform 端點 404 (Not Found)：找不到目標模型或此金鑰無權存取該端點。請確認 API Key 是否為 Agent Platform / Vertex AI 金鑰，或切換至「Google AI Studio」分頁。`,
+        });
+      }
+      if (errorMsg.includes('PERMISSION_DENIED') || errorMsg.includes('API_KEY_SERVICE_BLOCKED')) {
+        return res.json({
+          valid: false,
+          latencyMs,
+          error: `Agent Platform 存取權限受阻 (PERMISSION_DENIED)：請確認此 API Key 已啟用 Vertex AI API 權限。`,
         });
       }
     } else {

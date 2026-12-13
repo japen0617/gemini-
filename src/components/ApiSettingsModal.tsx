@@ -62,7 +62,7 @@ export const ApiSettingsModal: React.FC<ApiSettingsModalProps> = ({
   const [gcpProjectId, setGcpProjectId] = useState(apiConfig.gcpProjectId || '');
   const [gcpLocation, setGcpLocation] = useState(apiConfig.gcpLocation || 'global');
   const [customEndpoint, setCustomEndpoint] = useState(apiConfig.customEndpoint || '');
-  const [showAdvanced, setShowAdvanced] = useState(Boolean(apiConfig.customEndpoint));
+  const [showAdvanced, setShowAdvanced] = useState(Boolean(apiConfig.customEndpoint || apiConfig.gcpProjectId));
 
   const [isValidating, setIsValidating] = useState(false);
   const [savedSuccess, setSavedSuccess] = useState(false);
@@ -96,10 +96,14 @@ export const ApiSettingsModal: React.FC<ApiSettingsModalProps> = ({
       if (customEndpoint.trim()) {
         return customEndpoint.trim();
       }
-      const loc = gcpLocation || 'global';
-      const proj = gcpProjectId.trim() || '{PROJECT_ID}';
-      const host = loc === 'global' ? 'aiplatform.googleapis.com' : `${loc}-aiplatform.googleapis.com`;
-      return `https://${host}/v1/projects/${proj}/locations/${loc}/publishers/google/models/gemini-3.5-transcribe-preview:generateContent`;
+      if (gcpProjectId.trim()) {
+        const loc = gcpLocation || 'global';
+        const proj = gcpProjectId.trim();
+        const host = loc === 'global' ? 'aiplatform.googleapis.com' : `${loc}-aiplatform.googleapis.com`;
+        return `https://${host}/v1beta1/projects/${proj}/locations/${loc}/publishers/google/models/gemini-3.5-transcribe-preview:generateContent`;
+      }
+      // API-Key-only Express Mode (no Project ID required)
+      return 'https://aiplatform.googleapis.com/v1beta1/publishers/google/models/gemini-3.5-transcribe-preview:generateContent';
     }
     return 'https://generativelanguage.googleapis.com/v1beta (AI Studio) 或 https://aiplatform.googleapis.com (Agent Platform)';
   };
@@ -111,6 +115,7 @@ export const ApiSettingsModal: React.FC<ApiSettingsModalProps> = ({
     setSavedSuccess(false);
 
     const activeKeyToValidate = selectedPlatform === 'agent_platform' ? agentPlatformKey.trim() : geminiApiKey.trim();
+    const trimmedProjectId = selectedPlatform === 'agent_platform' ? gcpProjectId.trim() || undefined : undefined;
 
     try {
       const res = await fetch('/api/validate-key', {
@@ -121,8 +126,8 @@ export const ApiSettingsModal: React.FC<ApiSettingsModalProps> = ({
           geminiApiKey: geminiApiKey.trim() || undefined,
           agentPlatformKey: agentPlatformKey.trim() || undefined,
           platform: selectedPlatform,
-          gcpProjectId: selectedPlatform === 'agent_platform' ? gcpProjectId.trim() || undefined : undefined,
-          gcpLocation: selectedPlatform === 'agent_platform' ? gcpLocation || 'global' : undefined,
+          gcpProjectId: trimmedProjectId,
+          gcpLocation: trimmedProjectId ? gcpLocation || 'global' : undefined,
           customEndpoint: selectedPlatform === 'agent_platform' ? customEndpoint.trim() || undefined : undefined,
         }),
       });
@@ -138,8 +143,8 @@ export const ApiSettingsModal: React.FC<ApiSettingsModalProps> = ({
           agentPlatformKey: agentPlatformKey.trim(),
           keyType: selectedPlatform,
           detectedType: data.platform || data.detectedType || (selectedPlatform === 'agent_platform' ? 'agent_platform' : 'gemini_api'),
-          gcpProjectId: selectedPlatform === 'agent_platform' ? gcpProjectId.trim() || undefined : undefined,
-          gcpLocation: selectedPlatform === 'agent_platform' ? gcpLocation || 'global' : undefined,
+          gcpProjectId: trimmedProjectId,
+          gcpLocation: trimmedProjectId ? gcpLocation || 'global' : undefined,
           customEndpoint: selectedPlatform === 'agent_platform' ? customEndpoint.trim() || undefined : undefined,
           status: 'valid',
           message: data.message,
@@ -175,6 +180,7 @@ export const ApiSettingsModal: React.FC<ApiSettingsModalProps> = ({
   // Direct Apply & Save (even without running explicit probe)
   const handleDirectSave = () => {
     const activeKeyToSave = selectedPlatform === 'agent_platform' ? agentPlatformKey.trim() : geminiApiKey.trim();
+    const trimmedProjectId = selectedPlatform === 'agent_platform' ? gcpProjectId.trim() || undefined : undefined;
     const newConfig: ApiConfig = {
       platform: selectedPlatform,
       apiKey: activeKeyToSave,
@@ -182,8 +188,8 @@ export const ApiSettingsModal: React.FC<ApiSettingsModalProps> = ({
       agentPlatformKey: agentPlatformKey.trim(),
       keyType: selectedPlatform,
       detectedType: selectedPlatform === 'agent_platform' ? 'agent_platform' : 'gemini_api',
-      gcpProjectId: selectedPlatform === 'agent_platform' ? gcpProjectId.trim() || undefined : undefined,
-      gcpLocation: selectedPlatform === 'agent_platform' ? gcpLocation || 'global' : undefined,
+      gcpProjectId: trimmedProjectId,
+      gcpLocation: trimmedProjectId ? gcpLocation || 'global' : undefined,
       customEndpoint: selectedPlatform === 'agent_platform' ? customEndpoint.trim() || undefined : undefined,
       status: 'valid',
       testedAt: new Date().toISOString(),
@@ -431,43 +437,12 @@ export const ApiSettingsModal: React.FC<ApiSettingsModalProps> = ({
                     type="password"
                     value={agentPlatformKey}
                     onChange={(e) => setAgentPlatformKey(e.target.value)}
-                    placeholder="留空將使用伺服器預設金鑰，或貼上專屬金鑰 / Token (AQ... 或任何格式)"
+                    placeholder="只需貼上 Agent Platform API Key 即可直接連線（留空則使用系統預設金鑰）"
                     className="w-full bg-slate-900 border border-purple-700/60 rounded-xl px-4 py-2.5 text-sm text-white font-mono placeholder:text-slate-500 focus:outline-none focus:border-purple-400 focus:ring-1 focus:ring-purple-400 transition-colors"
                   />
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                  <div className="space-y-1.5">
-                    <label className="text-xs font-semibold text-slate-300 flex items-center space-x-1">
-                      <span>GCP 專案 ID (Project ID)</span>
-                      <span className="text-[10px] text-amber-400 font-normal">*Vertex AI 模型建議</span>
-                    </label>
-                    <input
-                      type="text"
-                      value={gcpProjectId}
-                      onChange={(e) => setGcpProjectId(e.target.value)}
-                      placeholder="例如: my-cloud-ai-project"
-                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-xs text-white font-mono placeholder:text-slate-500 focus:outline-none focus:border-purple-500 focus:ring-1 focus:ring-purple-500 transition-colors"
-                    />
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <label className="text-xs font-semibold text-slate-300 flex items-center space-x-1">
-                      <Globe className="w-3.5 h-3.5 text-purple-400" />
-                      <span>GCP 部署區域 (Location)</span>
-                    </label>
-                    <select
-                      value={gcpLocation}
-                      onChange={(e) => setGcpLocation(e.target.value)}
-                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-purple-500 focus:ring-1 focus:ring-purple-500 transition-colors"
-                    >
-                      {GCP_REGIONS.map((r) => (
-                        <option key={r.id} value={r.id}>
-                          {r.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    支援 API Key 直連模式（Express Mode），僅需填寫 API Key 即可使用，無需額外設定 GCP 專案 ID。
+                  </p>
                 </div>
 
                 {/* Gemini 3.5 Transcribe Preview Model Specs */}
@@ -482,7 +457,7 @@ export const ApiSettingsModal: React.FC<ApiSettingsModalProps> = ({
                     </span>
                   </div>
                   <p className="text-[11px] text-purple-200/90 leading-relaxed">
-                    Gemini 3.5 Transcribe 是專業級語音轉錄核心主力，專為大型預錄音訊語音轉文字工作流打造。
+                    Gemini 3.5 Transcribe 是專業級語音轉錄核心主力，透過 API Key 直連 <strong className="text-cyan-300 font-mono">aiplatform.googleapis.com</strong> 全球端點。
                   </p>
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1 font-mono text-[10px]">
                     <div className="bg-slate-900/80 p-2 rounded-lg border border-purple-500/20">
@@ -492,8 +467,8 @@ export const ApiSettingsModal: React.FC<ApiSettingsModalProps> = ({
                       </span>
                     </div>
                     <div className="bg-slate-900/80 p-2 rounded-lg border border-purple-500/20">
-                      <span className="text-slate-400 block text-[9px] font-sans">資料類型</span>
-                      <span className="text-purple-300 font-semibold">Audio ➔ Text</span>
+                      <span className="text-slate-400 block text-[9px] font-sans">連線方式</span>
+                      <span className="text-purple-300 font-semibold">API Key 直連</span>
                     </div>
                     <div className="bg-slate-900/80 p-2 rounded-lg border border-purple-500/20">
                       <span className="text-slate-400 block text-[9px] font-sans">最大時長</span>
@@ -508,7 +483,7 @@ export const ApiSettingsModal: React.FC<ApiSettingsModalProps> = ({
               </div>
             )}
 
-            {/* Advanced Custom Base URL Accordion (Only in Agent Platform) */}
+            {/* Advanced Optional Settings Accordion (Only in Agent Platform) */}
             {selectedPlatform === 'agent_platform' && (
               <div className="pt-2 border-t border-slate-800/80">
                 <button
@@ -517,21 +492,54 @@ export const ApiSettingsModal: React.FC<ApiSettingsModalProps> = ({
                   className="text-xs text-slate-400 hover:text-slate-200 flex items-center space-x-1.5 py-1"
                 >
                   <ChevronRight className={`w-3.5 h-3.5 transition-transform ${showAdvanced ? 'rotate-90' : ''}`} />
-                  <span>進階自訂端點 / API Proxy Gateway</span>
+                  <span>進階選項（選填：GCP 專案 ID、部署區域、自訂代理端點）</span>
                 </button>
 
                 {showAdvanced && (
-                  <div className="mt-2 space-y-1.5 animate-fadeIn">
-                    <input
-                      type="text"
-                      value={customEndpoint}
-                      onChange={(e) => setCustomEndpoint(e.target.value)}
-                      placeholder="例如: https://my-custom-proxy.internal.net"
-                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-xs text-white font-mono placeholder:text-slate-500 focus:outline-none focus:border-purple-500 transition-colors"
-                    />
-                    <p className="text-[11px] text-slate-500">
-                      若您的組織使用專屬 API 反向代理或私有 VPC Gateway，可在此指定自訂 Host URL。
-                    </p>
+                  <div className="mt-3 space-y-3 animate-fadeIn">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="space-y-1.5">
+                        <label className="text-xs font-semibold text-slate-300 flex items-center space-x-1">
+                          <span>GCP 專案 ID (選填)</span>
+                        </label>
+                        <input
+                          type="text"
+                          value={gcpProjectId}
+                          onChange={(e) => setGcpProjectId(e.target.value)}
+                          placeholder="留空即可（僅指定特定專案時填寫）"
+                          className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-xs text-white font-mono placeholder:text-slate-500 focus:outline-none focus:border-purple-500 focus:ring-1 focus:ring-purple-500 transition-colors"
+                        />
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <label className="text-xs font-semibold text-slate-300 flex items-center space-x-1">
+                          <Globe className="w-3.5 h-3.5 text-purple-400" />
+                          <span>GCP 部署區域 (選填)</span>
+                        </label>
+                        <select
+                          value={gcpLocation}
+                          onChange={(e) => setGcpLocation(e.target.value)}
+                          className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-purple-500 focus:ring-1 focus:ring-purple-500 transition-colors"
+                        >
+                          {GCP_REGIONS.map((r) => (
+                            <option key={r.id} value={r.id}>
+                              {r.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-semibold text-slate-300">自訂端點 / API Proxy Gateway (選填)</label>
+                      <input
+                        type="text"
+                        value={customEndpoint}
+                        onChange={(e) => setCustomEndpoint(e.target.value)}
+                        placeholder="例如: https://my-custom-proxy.internal.net"
+                        className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-xs text-white font-mono placeholder:text-slate-500 focus:outline-none focus:border-purple-500 transition-colors"
+                      />
+                    </div>
                   </div>
                 )}
               </div>

@@ -52,7 +52,7 @@ export const PlatformStatusBar: React.FC<PlatformStatusBarProps> = ({
           agentPlatformKey: apiConfig.agentPlatformKey || undefined,
           platform: activePlatform,
           gcpProjectId: isVertex ? apiConfig.gcpProjectId || undefined : undefined,
-          gcpLocation: isVertex ? apiConfig.gcpLocation || 'global' : undefined,
+          gcpLocation: isVertex && apiConfig.gcpProjectId ? apiConfig.gcpLocation || 'global' : undefined,
           customEndpoint: isVertex ? apiConfig.customEndpoint || undefined : undefined,
         }),
       });
@@ -157,13 +157,14 @@ export const PlatformStatusBar: React.FC<PlatformStatusBarProps> = ({
                   : '系統環境預設金鑰 (無需手動配置即可立即使用)'}
               </span>
               <span className="text-cyan-400 font-mono text-[10px]">
-                {isAiStudio ? '· 端點: v1beta' : '· 端點: global'}
+                {isAiStudio
+                  ? '· 端點: v1beta'
+                  : apiConfig.gcpProjectId
+                  ? `· 端點: ${apiConfig.gcpLocation || 'global'}`
+                  : '· 端點: aiplatform (API Key 直連)'}
               </span>
               {apiConfig.gcpProjectId && isVertex && (
                 <span className="text-purple-300">· 專案: {apiConfig.gcpProjectId}</span>
-              )}
-              {isVertex && (
-                <span className="text-slate-400">· 區域: {apiConfig.gcpLocation || 'global'}</span>
               )}
             </p>
           </div>
