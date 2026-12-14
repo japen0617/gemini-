@@ -46,6 +46,25 @@ export interface AudioChunkMeta {
   error?: string;
 }
 
+export interface ProofreadChange {
+  segmentId: number;
+  original: string;
+  corrected: string;
+  reason: string;
+}
+
+export interface ProofreadRecord {
+  proofreadAt: string;
+  modelUsed: string;
+  mode: 'typo' | 'semantic' | 'glossary';
+  changesCount: number;
+  changes: ProofreadChange[];
+  summarySynced?: boolean;
+  previousSegments?: SubtitleSegment[];
+  previousTranscript?: string;
+  previousSummary?: AIAnalysisSummary;
+}
+
 export interface TranscriptionProject {
   id: string;
   title: string;
@@ -60,6 +79,8 @@ export interface TranscriptionProject {
   chunkDurationMinutes?: number;
   chunksMeta?: AudioChunkMeta[];
   sourceLanguage?: string;
+  customVocabulary?: string[];
+  proofreadRecord?: ProofreadRecord;
   fullTranscript: string;
   segments: SubtitleSegment[];
   summary: AIAnalysisSummary;

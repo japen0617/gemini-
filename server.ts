@@ -1,6 +1,6 @@
 import express from 'express';
 import path from 'path';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
 import { createServer as createViteServer } from 'vite';
 import dotenv from 'dotenv';
 import * as OpenCC from 'opencc-js';
@@ -128,7 +128,11 @@ function createGenAIClient(config: PlatformConfig): { client: GoogleGenAI; platf
         project: gcpProjectId,
         location: loc,
         apiKey: resolvedKey,
-        ...(customEndpoint ? { httpOptions: { baseUrl: customEndpoint } } : {}),
+        apiVersion: 'v1beta1',
+        httpOptions: {
+          headers: { 'User-Agent': 'aistudio-build' },
+          ...(customEndpoint ? { baseUrl: customEndpoint } : {}),
+        },
       });
     } else {
       // Agent Platform / Vertex AI Express Mode: API key only (no project ID or location required)
@@ -136,7 +140,11 @@ function createGenAIClient(config: PlatformConfig): { client: GoogleGenAI; platf
       client = new GoogleGenAI({
         vertexai: true,
         apiKey: resolvedKey,
-        ...(customEndpoint ? { httpOptions: { baseUrl: customEndpoint } } : {}),
+        apiVersion: 'v1beta1',
+        httpOptions: {
+          headers: { 'User-Agent': 'aistudio-build' },
+          ...(customEndpoint ? { baseUrl: customEndpoint } : {}),
+        },
       });
     }
   } else {
@@ -145,6 +153,10 @@ function createGenAIClient(config: PlatformConfig): { client: GoogleGenAI; platf
     endpointUrl = 'https://generativelanguage.googleapis.com/v1beta';
     client = new GoogleGenAI({
       apiKey: resolvedKey,
+      apiVersion: 'v1beta',
+      httpOptions: {
+        headers: { 'User-Agent': 'aistudio-build' },
+      },
     });
   }
 
@@ -153,11 +165,13 @@ function createGenAIClient(config: PlatformConfig): { client: GoogleGenAI; platf
 
 // Helper to call ai.models.generateContent with exponential backoff on 429 / 503 / transient rate limit errors
 // and automatic fallback model/client switching on high-demand, 404 or endpoint/model errors
-// Waterfall model cascade for text processing and general tasks:
-// 1. Gemini 3.8 Flash (預設首選)
-// 2. Gemini 3.7 Flash (若 3.8 額度滿/速率限制，優先降級)
-// 3. Gemini 3.5 Flash (若 3.8 與 3.7 額度皆滿，進一步降級)
+// Waterfall model cascade for text processing, proofreading, and general tasks:
+// 1. Gemini 4 Hydrogen (預設首選)
+// 2. Gemini 3.8 Flash (若 4 Hydrogen 額度滿/異常，優先降級)
+// 3. Gemini 3.7 Flash (進一步降級)
+// 4. Gemini 3.5 Flash (最終保底降級)
 const FLASH_CASCADE_MODELS = [
+  'gemini-4-hydrogen',
   'gemini-3.8-flash',
   'gemini-3.7-flash',
   'gemini-3.5-flash',
@@ -166,19 +180,19 @@ const FLASH_CASCADE_MODELS = [
 async function generateContentWithRetry(
   ai: GoogleGenAI,
   params: any,
-  maxRetries = 3,
+  maxRetries = 4,
   fallbackApiKey?: string
 ): Promise<any> {
   let attempt = 0;
-  let currentModel = params.model || 'gemini-3.8-flash';
+  let currentModel = params.model || 'gemini-4-hydrogen';
 
   // Construct candidate models sequence strictly respecting user instruction:
-  // Primary: gemini-3.8-flash -> Fallback 1: gemini-3.7-flash -> Fallback 2: gemini-3.5-flash
+  // Primary: gemini-4-hydrogen -> gemini-3.8-flash -> gemini-3.7-flash -> gemini-3.5-flash
   let candidateModels: string[];
   if (currentModel.includes('transcribe')) {
-    candidateModels = [currentModel, 'gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.5-flash'];
+    candidateModels = [currentModel, ...FLASH_CASCADE_MODELS];
   } else {
-    candidateModels = ['gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.5-flash'];
+    candidateModels = [...FLASH_CASCADE_MODELS];
     if (!candidateModels.includes(currentModel)) {
       candidateModels = [currentModel, ...candidateModels];
     }
@@ -192,10 +206,12 @@ async function generateContentWithRetry(
 
   while (attempt <= maxRetries) {
     try {
-      return await currentAi.models.generateContent({
+      const response = await currentAi.models.generateContent({
         ...params,
         model: currentModel,
       });
+      (response as any)._usedModel = currentModel;
+      return response;
     } catch (err: any) {
       attempt++;
       const errMsg = err?.message || String(err || '');
@@ -227,11 +243,15 @@ async function generateContentWithRetry(
         errMsg.includes('PERMISSION_DENIED') ||
         errMsg.includes('API_KEY_SERVICE_BLOCKED');
 
-      // If client threw 404/403 (e.g. endpoint path or model mismatch), fallback to standard Google AI Studio client
+      // If client threw 404/403 (e.g. endpoint path or model mismatch), fallback to standard Google AI Studio v1beta client
       if (isModelOrAuthIssue) {
         try {
           currentAi = new GoogleGenAI({
             apiKey: fallbackApiKey || process.env.GEMINI_API_KEY || '',
+            apiVersion: 'v1beta',
+            httpOptions: {
+              headers: { 'User-Agent': 'aistudio-build' },
+            },
           });
         } catch {
           // keep existing
@@ -239,7 +259,7 @@ async function generateContentWithRetry(
       }
 
       // Try next model in the waterfall cascade:
-      // gemini-3.8-flash -> gemini-3.7-flash -> gemini-3.5-flash
+      // gemini-4-hydrogen -> gemini-3.8-flash -> gemini-3.7-flash -> gemini-3.5-flash
       if ((isTransient || isModelOrAuthIssue || isRateLimit) && modelIdx + 1 < candidateModels.length) {
         modelIdx++;
         const prevModel = currentModel;
@@ -264,11 +284,12 @@ function getPlatformModels(platform: 'gemini_api' | 'agent_platform') {
   if (platform === 'agent_platform') {
     return {
       transcribe: 'gemini-3.5-transcribe-preview',
-      fallback: 'gemini-3.8-flash',
-      general: 'gemini-3.8-flash',
-      cascadeFallback1: 'gemini-3.7-flash',
-      cascadeFallback2: 'gemini-3.5-flash',
-      modelName: 'Gemini 3.5 Transcribe Preview',
+      fallback: 'gemini-4-hydrogen',
+      general: 'gemini-4-hydrogen',
+      cascadeFallback1: 'gemini-3.8-flash',
+      cascadeFallback2: 'gemini-3.7-flash',
+      cascadeFallback3: 'gemini-3.5-flash',
+      modelName: 'Gemini 3.5 Transcribe Preview + Gemini 4 Hydrogen',
       maxAudioDurationMinutes: 15,
       supportedDataTypes: 'Inputs: audio Output: text',
       locations: 'global',
@@ -277,11 +298,12 @@ function getPlatformModels(platform: 'gemini_api' | 'agent_platform') {
   }
   return {
     transcribe: 'gemini-3.5-transcribe',
-    fallback: 'gemini-3.8-flash',
-    general: 'gemini-3.8-flash',
-    cascadeFallback1: 'gemini-3.7-flash',
-    cascadeFallback2: 'gemini-3.5-flash',
-    modelName: 'Gemini 3.5 Transcribe',
+    fallback: 'gemini-4-hydrogen',
+    general: 'gemini-4-hydrogen',
+    cascadeFallback1: 'gemini-3.8-flash',
+    cascadeFallback2: 'gemini-3.7-flash',
+    cascadeFallback3: 'gemini-3.5-flash',
+    modelName: 'Gemini 3.5 Transcribe + Gemini 4 Hydrogen',
     maxAudioDurationMinutes: 15,
     supportedDataTypes: 'Inputs: audio Output: text',
     locations: 'global',
@@ -706,6 +728,7 @@ app.post('/api/transcribe', async (req, res) => {
     let audioDuration = 0;
     let fileName: string | undefined;
     let sampleType: string | undefined;
+    let customVocabularyRaw: string | string[] | undefined;
 
     if (isBinaryUpload) {
       const q = req.query;
@@ -717,6 +740,15 @@ app.post('/api/transcribe', async (req, res) => {
       audioDuration = Number(q.audioDuration) || 0;
       fileName = typeof q.fileName === 'string' && q.fileName ? q.fileName : undefined;
       sampleType = typeof q.sampleType === 'string' && q.sampleType ? q.sampleType : undefined;
+      if (typeof q.customVocabulary === 'string' && q.customVocabulary.trim()) {
+        customVocabularyRaw = q.customVocabulary;
+      } else if (typeof req.headers['x-custom-vocabulary'] === 'string' && req.headers['x-custom-vocabulary'].trim()) {
+        try {
+          customVocabularyRaw = decodeURIComponent(req.headers['x-custom-vocabulary']);
+        } catch {
+          customVocabularyRaw = req.headers['x-custom-vocabulary'];
+        }
+      }
     } else {
       ({
         audioBase64,
@@ -727,8 +759,26 @@ app.post('/api/transcribe', async (req, res) => {
         audioDuration = 0,
         fileName,
         sampleType,
+        customVocabulary: customVocabularyRaw,
       } = req.body || {});
     }
+
+    // Parse custom vocabulary list (supports array or newline/comma-separated text)
+    const customVocabList: string[] = Array.isArray(customVocabularyRaw)
+      ? customVocabularyRaw.map((v) => String(v || '').trim()).filter(Boolean)
+      : typeof customVocabularyRaw === 'string'
+      ? customVocabularyRaw
+          .split(/[\n,，、;；]+/)
+          .map((v) => v.trim())
+          .filter(Boolean)
+      : [];
+
+    const vocabDirective =
+      customVocabList.length > 0
+        ? `\n\nCUSTOM VOCABULARY & DOMAIN GLOSSARY (CRITICAL ACCURACY HINT):
+The speaker frequently uses the following proper nouns, brand names, people, technical terms, or preferred spellings. When audio sounds similar to any of these terms, you MUST prioritize these exact spellings (if written as "A => B", replace misheard A with exact term B):
+${customVocabList.map((term) => `- ${term}`).join('\n')}`
+        : '';
 
     const sampleMatch = matchSamplePreset(fileName, sampleType);
 
@@ -790,15 +840,15 @@ CRITICAL LANGUAGE AND SCRIPT DIRECTIVE:
 1. Target language: Traditional Chinese (繁體中文 / 臺灣正體，zh-TW).
 2. SCRIPT REQUIREMENT: You MUST transcribe and output all Chinese words EXCLUSIVELY in Traditional Chinese characters (正體繁體字).
 3. STRICTLY PROHIBITED: Do NOT output Simplified Chinese characters under any circumstances (禁止輸出簡體字。例如請將「这个、发、会、电脑、软件、视频、质量、数据」寫為「這個、發、會、電腦、軟體、影片、品質、數據」等正體繁體字).
-4. Use standard Traditional Chinese full-width punctuation (，。！？：；「」『』).
+4. Use standard Traditional Chinese full-width punctuation (，。！？：；「」『』).${vocabDirective}
 Output the complete verbatim transcription text.`;
     } else if (languageHint) {
       transcriptionPrompt = `Please transcribe this audio recording accurately.
-Include all spoken words, sentences, punctuation, and natural phrasing. The expected primary language is ${languageHint}.
+Include all spoken words, sentences, punctuation, and natural phrasing. The expected primary language is ${languageHint}.${vocabDirective}
 Output the complete verbatim transcription text.`;
     } else {
       transcriptionPrompt = `Please transcribe this audio recording accurately.
-Include all spoken words, sentences, punctuation, and natural phrasing. Preserve original language, punctuation, and speaker nuances.
+Include all spoken words, sentences, punctuation, and natural phrasing. Preserve original language, punctuation, and speaker nuances.${vocabDirective}
 Output the complete verbatim transcription text.`;
     }
 
@@ -813,7 +863,7 @@ Output the complete verbatim transcription text.`;
           model: models.transcribe,
           contents: [audioPart, transcriptionPrompt],
         },
-        3,
+        4,
         platformConfig.apiKey
       );
       fullTranscript = transcribeResponse.text?.trim() || '';
@@ -822,16 +872,16 @@ Output the complete verbatim transcription text.`;
       console.info(`[Transcribe] Initial model ${models.transcribe} reached fallback: ${transcribeErr?.status || transcribeErr?.code || 'attempted'}`);
     }
 
-    // Attempt 2: Fallback to multimodal general model if Attempt 1 failed or if model was different
+    // Attempt 2: Fallback to multimodal general model (gemini-4-hydrogen -> 3.8 -> 3.7 -> 3.5) if Attempt 1 failed
     if (!fullTranscript && models.fallback !== models.transcribe) {
       try {
         const fallbackPromptText = isTradChinese
           ? `Transcribe all speech in this audio file verbatim strictly in TRADITIONAL CHINESE (繁體中文 / 臺灣正體，zh-TW). 
-MANDATORY: You MUST write strictly in Traditional Chinese characters (正體字). Never use Simplified Chinese characters (禁止簡體字).
+MANDATORY: You MUST write strictly in Traditional Chinese characters (正體字). Never use Simplified Chinese characters (禁止簡體字).${vocabDirective}
 If speech is present, provide the exact verbatim transcription. 
 If no clear human speech is found (e.g. tone, music, background noise), describe the audio content concisely in Traditional Chinese (e.g., [背景音效與提示音頻] or [無人聲純音訊片段]). 
 Never return an empty response.`
-          : `Transcribe all speech in this audio file verbatim. ${languageHint ? `Language: ${languageHint}.` : ''} 
+          : `Transcribe all speech in this audio file verbatim. ${languageHint ? `Language: ${languageHint}.` : ''}${vocabDirective}
 If speech is present, provide the exact verbatim transcription. 
 If no clear human speech is found (e.g. tone, music, background noise), describe the audio content concisely in Traditional Chinese (e.g., [背景音效與提示音頻] or [無人聲純音訊片段]). 
 Never return an empty response.`;
@@ -845,7 +895,7 @@ Never return an empty response.`;
               fallbackPromptText,
             ],
           },
-          3,
+          4,
           platformConfig.apiKey
         );
         fullTranscript = fallbackResponse.text?.trim() || '';
@@ -855,11 +905,13 @@ Never return an empty response.`;
       }
     }
 
-    // Attempt 3: If activePlatform was agent_platform and failed, try standard Google AI Studio client with gemini-3.5-transcribe
+    // Attempt 3: If activePlatform was agent_platform and failed, try standard Google AI Studio v1beta client with gemini-3.5-transcribe
     if (!fullTranscript && activePlatform === 'agent_platform') {
       try {
         const standardAi = new GoogleGenAI({
           apiKey: platformConfig.geminiApiKey || platformConfig.apiKey || process.env.GEMINI_API_KEY || '',
+          apiVersion: 'v1beta',
+          httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
         });
         const standardResponse = await generateContentWithRetry(
           standardAi,
@@ -867,7 +919,7 @@ Never return an empty response.`;
             model: 'gemini-3.5-transcribe',
             contents: [audioPart, transcriptionPrompt],
           },
-          2
+          3
         );
         fullTranscript = standardResponse.text?.trim() || '';
       } catch (stdErr: any) {
@@ -929,7 +981,7 @@ Please perform two tasks:
    - toneAndSentiment: Tone description (e.g. 專業正式、輕鬆幽默、教學導向).
    - targetAudience: Target audience description.
 
-${isTradChinese ? '【絕對強制字體規範】：所有 subtitle segment text 與 structured summary 內容，必須一律使用「正體繁體中文（Traditional Chinese, zh-TW）」，嚴格禁止輸出任何簡體字。' : ''}
+${isTradChinese ? '【絕對強制字體規範】：所有 subtitle segment text 與 structured summary 內容，必須一律使用「正體繁體中文（Traditional Chinese, zh-TW）」，嚴格禁止輸出任何簡體字。' : ''}${vocabDirective}
 
 Return ONLY valid JSON matching this schema.`;
 
@@ -999,7 +1051,7 @@ ${fullTranscript}
 """
 Total chunk duration: ${estimatedDuration} seconds, starting from offset ${timeOffset} seconds.
 Break this down into subtitle segments with start, end timestamps and text.
-${isTradChinese ? 'CRITICAL: The text of every subtitle segment MUST be written strictly in Traditional Chinese characters (正體繁體中文, zh-TW). Do NOT output Simplified Chinese characters.' : ''}
+${isTradChinese ? 'CRITICAL: The text of every subtitle segment MUST be written strictly in Traditional Chinese characters (正體繁體中文, zh-TW). Do NOT output Simplified Chinese characters.' : ''}${vocabDirective}
 Return ONLY JSON: { "segments": [{ "start": number, "end": number, "text": string }] }`;
 
         const structuredResponse = await generateContentWithRetry(
@@ -1162,7 +1214,7 @@ Return ONLY a JSON array where each object has "id" and "text" (translated).`;
       const response = await generateContentWithRetry(
         ai,
         {
-          model: models.general || 'gemini-3.8-flash',
+          model: models.general || 'gemini-4-hydrogen',
           contents: prompt,
           config: {
             responseMimeType: 'application/json',
@@ -1179,7 +1231,7 @@ Return ONLY a JSON array where each object has "id" and "text" (translated).`;
             },
           },
         },
-        3,
+        4,
         platformConfig.apiKey
       );
 
@@ -1189,9 +1241,11 @@ Return ONLY a JSON array where each object has "id" and "text" (translated).`;
     } catch (genErr: any) {
       console.warn('[Translate] Primary structured translation attempt failed, trying cascade fallback...', genErr?.message);
       // Secondary attempt with plain text across user cascade:
-      // gemini-3.8-flash -> gemini-3.7-flash -> gemini-3.5-flash
+      // gemini-4-hydrogen -> gemini-3.8-flash -> gemini-3.7-flash -> gemini-3.5-flash
       const standardAi = new GoogleGenAI({
         apiKey: platformConfig.apiKey || process.env.GEMINI_API_KEY || '',
+        apiVersion: 'v1beta',
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
       });
       for (const cascadeModel of FLASH_CASCADE_MODELS) {
         try {
@@ -1259,9 +1313,21 @@ Return ONLY a JSON array where each object has "id" and "text" (translated).`;
  */
 app.post('/api/summarize', async (req, res) => {
   try {
-    const { transcript, customPrompt, language = 'zh-TW' } = req.body;
-    if (!transcript) {
-      return res.status(400).json({ error: 'Missing transcript text.' });
+    const {
+      transcript,
+      segments = [],
+      customVocabulary = [],
+      customPrompt,
+      language = 'zh-TW',
+    } = req.body || {};
+
+    const hasSegments = Array.isArray(segments) && segments.length > 0;
+    const effectiveTranscript =
+      (transcript && String(transcript).trim()) ||
+      (hasSegments ? segments.map((s: any) => String(s.text || '')).join('\n') : '');
+
+    if (!effectiveTranscript) {
+      return res.status(400).json({ error: '缺少可供摘要的逐字稿內容。' });
     }
 
     const platformConfig = getPlatformConfigFromReq(req);
@@ -1270,26 +1336,49 @@ app.post('/api/summarize', async (req, res) => {
 
     const isTradChinese = isTraditionalChineseHint(language);
 
-    const prompt = `Analyze this full transcript and generate an executive summary, key takeaways, action items, chapters, and keywords.
+    const vocabList: string[] = Array.isArray(customVocabulary)
+      ? customVocabulary.map((v: any) => String(v || '').trim()).filter(Boolean)
+      : [];
+
+    const vocabDirective =
+      vocabList.length > 0
+        ? `\n重要專有名詞與自訂詞彙（摘要、要點、章節與關鍵字必須嚴格沿用下列正確寫法，不可改回舊稱或錯字）：\n${vocabList.map((v) => `- ${v}`).join('\n')}\n`
+        : '';
+
+    // When timestamped segments are provided, pass compact timestamped lines so chapters match exact timestamps
+    const transcriptForPrompt = hasSegments
+      ? segments
+          .map((s: any) => {
+            const sec = Math.max(0, Math.floor(Number(s.start) || 0));
+            const hh = String(Math.floor(sec / 3600)).padStart(2, '0');
+            const mm = String(Math.floor((sec % 3600) / 60)).padStart(2, '0');
+            const ss = String(sec % 60).padStart(2, '0');
+            return `[${hh}:${mm}:${ss} | ${sec}s] ${String(s.text || '').trim()}`;
+          })
+          .join('\n')
+      : effectiveTranscript;
+
+    const prompt = `Analyze this full corrected transcript and generate an accurate executive summary, key takeaways, action items, chapters (with exact timestamp in seconds and HH:MM:SS timestampStr matching the transcript timeline), keywords, toneAndSentiment, and targetAudience.
 Language requirement: Use Traditional Chinese (繁體中文 / 臺灣正體，zh-TW).
 ${isTradChinese ? '【絕對強制字體規範】：語言與文字必須絕對使用正體繁體中文（繁體中文 / Traditional Chinese，zh-TW），嚴格禁止任何簡體字。' : ''}
-${customPrompt ? `Special instructions: ${customPrompt}` : ''}
-
+${vocabDirective}${customPrompt ? `Special instructions: ${customPrompt}\n` : ''}
 Transcript:
 """
-${transcript}
+${transcriptForPrompt}
 """
 
 Return ONLY JSON matching the schema.`;
 
     let summary: any = null;
+    let modelUsed = models.general || 'gemini-4-hydrogen';
     try {
       const response = await generateContentWithRetry(
         ai,
         {
-          model: models.general || 'gemini-3.8-flash',
+          model: models.general || 'gemini-4-hydrogen',
           contents: prompt,
           config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
             responseMimeType: 'application/json',
             responseSchema: {
               type: Type.OBJECT,
@@ -1318,9 +1407,13 @@ Return ONLY JSON matching the schema.`;
             },
           },
         },
-        3,
+        4,
         platformConfig.apiKey
       );
+
+      if ((response as any)?._usedModel) {
+        modelUsed = (response as any)._usedModel;
+      }
 
       const raw = response.text?.trim() || '{}';
       const cleanJson = raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
@@ -1329,17 +1422,24 @@ Return ONLY JSON matching the schema.`;
       console.warn('[Summarize] Structured AI summary attempt failed, trying cascade fallback...', genErr?.message);
       const standardAi = new GoogleGenAI({
         apiKey: platformConfig.apiKey || process.env.GEMINI_API_KEY || '',
+        apiVersion: 'v1beta',
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
       });
       for (const cascadeModel of FLASH_CASCADE_MODELS) {
         try {
           const fallbackRes = await standardAi.models.generateContent({
             model: cascadeModel,
             contents: prompt,
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              responseMimeType: 'application/json',
+            },
           });
           const raw = fallbackRes.text?.trim() || '{}';
           const cleanJson = raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
           summary = JSON.parse(cleanJson);
           if (summary && summary.executiveSummary) {
+            modelUsed = cascadeModel;
             break;
           }
         } catch {
@@ -1350,7 +1450,7 @@ Return ONLY JSON matching the schema.`;
       if (!summary || !summary.executiveSummary) {
         // Fallback default summary structure
         summary = {
-          executiveSummary: transcript.slice(0, 300) + '...',
+          executiveSummary: effectiveTranscript.slice(0, 300) + '...',
           keyPoints: ['已完成語音文字分析', '包含標準時間戳與章節資訊', '可匯出 SRT/VTT 雙語字幕'],
           actionItems: ['下載字幕檔案進行後製套用', '檢視關鍵字與章節段落'],
           chapters: [
@@ -1372,9 +1472,194 @@ Return ONLY JSON matching the schema.`;
       summary = convertSummaryToTrad(summary);
     }
 
-    res.json({ summary });
+    res.json({ success: true, summary, modelUsed });
   } catch (error: any) {
     console.error('Summary error:', error);
+    const formatted = formatApiError(error);
+    res.status(formatted.status).json({
+      error: formatted.message,
+      code: formatted.code,
+      isAuthError: formatted.isAuthError,
+    });
+  }
+});
+
+/**
+ * 3.5 Post-Transcription AI Proofreading & Semantic Correction
+ * Defaults to gemini-4-hydrogen (with automatic cascade fallback 3.8-flash -> 3.7-flash -> 3.5-flash)
+ */
+app.post('/api/proofread', async (req, res) => {
+  try {
+    const {
+      segments = [],
+      fullTranscript = '',
+      customVocabulary = [],
+      mode = 'semantic',
+      customInstructions = '',
+      languageHint = 'zh-TW',
+    } = req.body || {};
+
+    if (!Array.isArray(segments) || segments.length === 0) {
+      return res.status(400).json({ error: '缺少可校對的字幕段落資料。' });
+    }
+
+    const platformConfig = getPlatformConfigFromReq(req);
+    const { client: ai, platform: activePlatform } = createGenAIClient(platformConfig);
+    const models = getPlatformModels(activePlatform);
+    const isTradChinese = isTraditionalChineseHint(languageHint);
+
+    const vocabList: string[] = Array.isArray(customVocabulary)
+      ? customVocabulary.map((v: any) => String(v || '').trim()).filter(Boolean)
+      : typeof customVocabulary === 'string'
+      ? customVocabulary
+          .split(/[\n,，、;；]+/)
+          .map((v: string) => v.trim())
+          .filter(Boolean)
+      : [];
+
+    const modeInstruction =
+      mode === 'typo'
+        ? '模式【精準錯字與同音誤聽修正】：僅修正明顯的錯別字、同音誤聽字、標點符號錯誤與專有名詞拼寫錯誤，盡量忠實保留講者原本的口語句型與節奏，不要任意改寫原意。'
+        : mode === 'glossary'
+        ? '模式【專有名詞與詞彙嚴格對齊】：優先對照自訂詞彙表修正所有諧音誤聽的人名、品牌名、產品代號、專業術語與英文縮寫，同時修正明顯錯別字。'
+        : '模式【錯字修正與字義順暢度優化】：修正錯別字、同音誤聽、語音辨識造成的語意不通、不自然的斷詞與重複贅字，讓每句字幕語意清晰通順且貼近真實情境，同時忠於講者原意。';
+
+    const vocabSection =
+      vocabList.length > 0
+        ? `\n自訂詞彙／專有名詞對照表（若原文中有發音相近或誤聽詞，請務必修正為下列正確寫法；若格式為「A => B」，請將 A 改為 B）：\n${vocabList.map((v) => `- ${v}`).join('\n')}\n`
+        : '';
+
+    const extraSection =
+      customInstructions && String(customInstructions).trim()
+        ? `\n使用者額外校對指示：${String(customInstructions).trim()}\n`
+        : '';
+
+    // Process in safe batches of up to 70 segments so long transcripts never exceed output limits
+    const BATCH_SIZE = 70;
+    const correctedMap = new Map<number, { text: string; reason: string }>();
+    let modelUsed = models.general || 'gemini-4-hydrogen';
+
+    for (let start = 0; start < segments.length; start += BATCH_SIZE) {
+      const batch = segments.slice(start, start + BATCH_SIZE).map((s: any) => ({
+        id: Number(s.id),
+        text: String(s.text || ''),
+      }));
+
+      const prompt = `你是一位專業的資深語音逐字稿與字幕校對編輯。請根據上下文語境，對下列語音轉譯後的字幕段落進行錯字與字義修正。
+
+${modeInstruction}
+${vocabSection}${extraSection}
+規則：
+1. 必須保留每一筆輸入的 id，不可合併、刪除或新增段落。
+2. 僅在確實有錯字、同音誤聽、專有名詞錯誤或語意不通時修改 text；若原句完全正確，請原封不動保留 text 並將 reason 設為空字串 ""。
+3. 若有修改，請在 reason 中以簡短繁體中文說明修正原因（例如：「同音誤聽修正」、「依自訂詞彙修正」、「語意通順優化」、「標點修正」）。
+${isTradChinese ? '4. 【強制正體中文規範】：所有中文輸出必須一律使用標準臺灣正體繁體中文（zh-TW），嚴禁出現簡體字。' : ''}
+
+輸入字幕段落 JSON：
+${JSON.stringify(batch)}
+
+請僅回傳符合 schema 的 JSON 陣列。`;
+
+      const response = await generateContentWithRetry(
+        ai,
+        {
+          model: models.general || 'gemini-4-hydrogen',
+          contents: prompt,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  id: { type: Type.INTEGER },
+                  text: { type: Type.STRING },
+                  reason: { type: Type.STRING },
+                },
+                required: ['id', 'text', 'reason'],
+              },
+            },
+          },
+        },
+        4,
+        platformConfig.apiKey
+      );
+
+      if ((response as any)?._usedModel) {
+        modelUsed = (response as any)._usedModel;
+      }
+
+      const raw = response.text?.trim() || '[]';
+      const cleanJson = raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+      let parsedBatch: any[] = [];
+      try {
+        const parsed = JSON.parse(cleanJson);
+        if (Array.isArray(parsed)) {
+          parsedBatch = parsed;
+        }
+      } catch (parseErr) {
+        console.warn('Proofread batch JSON parse warning, attempting bracket extraction:', parseErr);
+        const matchArr = cleanJson.match(/\[[\s\S]*\]/);
+        if (matchArr) {
+          try {
+            const recovered = JSON.parse(matchArr[0]);
+            if (Array.isArray(recovered)) parsedBatch = recovered;
+          } catch {
+            // Keep original text for this batch
+          }
+        }
+      }
+
+      if (Array.isArray(parsedBatch)) {
+        for (const item of parsedBatch) {
+          const segId = Number(item.id);
+          if (!Number.isNaN(segId) && typeof item.text === 'string') {
+            const finalText = isTradChinese ? s2tw(item.text.trim()) : item.text.trim();
+            const finalReason = item.reason ? (isTradChinese ? s2tw(String(item.reason).trim()) : String(item.reason).trim()) : '';
+            correctedMap.set(segId, { text: finalText, reason: finalReason });
+          }
+        }
+      }
+    }
+
+    const changes: { segmentId: number; original: string; corrected: string; reason: string }[] = [];
+    const correctedSegments = segments.map((seg: any) => {
+      const segId = Number(seg.id);
+      const originalText = String(seg.text || '').trim();
+      const match = correctedMap.get(segId);
+      const newText = match && match.text ? match.text : originalText;
+
+      if (newText !== originalText) {
+        changes.push({
+          segmentId: segId,
+          original: originalText,
+          corrected: newText,
+          reason: match?.reason || '錯字或語意修正',
+        });
+      }
+
+      return {
+        ...seg,
+        text: newText,
+      };
+    });
+
+    const correctedTranscript =
+      correctedSegments.map((s: any) => s.text).join('\n') || fullTranscript;
+
+    return res.json({
+      success: true,
+      correctedSegments,
+      correctedTranscript,
+      changes,
+      changesCount: changes.length,
+      modelUsed,
+      mode,
+      proofreadAt: new Date().toISOString(),
+    });
+  } catch (error: any) {
+    console.error('Proofread API Error:', error);
     const formatted = formatApiError(error);
     res.status(formatted.status).json({
       error: formatted.message,

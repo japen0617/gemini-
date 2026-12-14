@@ -387,7 +387,7 @@ export const ApiSettingsModal: React.FC<ApiSettingsModalProps> = ({
                     </span>
                   </div>
                   <p className="text-[11px] text-indigo-200/90 leading-relaxed">
-                    在 Google AI Studio 平台模式下，系統一律嚴格限定連線至 <strong className="text-cyan-300 font-mono">https://generativelanguage.googleapis.com/v1beta</strong> 端點，以確保金鑰相容且穩定轉錄。
+                    在 Google AI Studio 平台模式下，系統一律嚴格限定連線至 <strong className="text-cyan-300 font-mono">https://generativelanguage.googleapis.com/v1beta</strong> 端點；語音轉錄採用 <strong className="text-white">Gemini 3.5 Transcribe</strong>，文字校對／摘要／翻譯預設採用 <strong className="text-cyan-300">Gemini 4 Hydrogen</strong>（配額滿時自動降級至 3.8 / 3.7 / 3.5 Flash）。
                   </p>
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1 font-mono text-[10px]">
                     <div className="bg-slate-900/80 p-2 rounded-lg border border-indigo-500/20">
@@ -457,7 +457,7 @@ export const ApiSettingsModal: React.FC<ApiSettingsModalProps> = ({
                     </span>
                   </div>
                   <p className="text-[11px] text-purple-200/90 leading-relaxed">
-                    Gemini 3.5 Transcribe 是專業級語音轉錄核心主力，透過 API Key 直連 <strong className="text-cyan-300 font-mono">aiplatform.googleapis.com</strong> 全球端點。
+                    語音轉錄採用專業級 <strong className="text-white">Gemini 3.5 Transcribe Preview</strong>，文字校對／摘要／翻譯預設採用 <strong className="text-cyan-300">Gemini 4 Hydrogen</strong>（額度滿時自動降級），透過 API Key 直連 <strong className="text-cyan-300 font-mono">aiplatform.googleapis.com</strong> 全球端點。
                   </p>
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1 font-mono text-[10px]">
                     <div className="bg-slate-900/80 p-2 rounded-lg border border-purple-500/20">

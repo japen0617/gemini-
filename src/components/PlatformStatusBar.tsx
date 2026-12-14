@@ -135,6 +135,11 @@ export const PlatformStatusBar: React.FC<PlatformStatusBarProps> = ({
                 </span>
               </span>
 
+              {/* Default LLM Pill */}
+              <span className="inline-flex items-center space-x-1 text-[11px] font-mono px-2 py-0.5 rounded-full bg-cyan-950/50 border border-cyan-500/35 text-cyan-200">
+                <span>LLM: Gemini 4 Hydrogen</span>
+              </span>
+
               {/* Status pill */}
               <span className="inline-flex items-center space-x-1 text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-300">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />

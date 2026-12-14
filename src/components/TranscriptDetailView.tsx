@@ -23,6 +23,12 @@ import {
   Bookmark,
   ChevronRight,
   ExternalLink,
+  Wand2,
+  AlertCircle,
+  BookOpen,
+  Loader2,
+  CheckCircle2,
+  RefreshCw,
 } from 'lucide-react';
 import {
   TranscriptionProject,
@@ -30,6 +36,7 @@ import {
   SUPPORTED_LANGUAGES,
   SupportedLanguage,
   ApiConfig,
+  ProofreadChange,
 } from '../types';
 import { AudioPlayer } from './AudioPlayer';
 import { formatAudioTime } from '../utils/audioUtils';
@@ -58,7 +65,7 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
   onBack,
   onUpdateProject,
 }) => {
-  const [activeTab, setActiveTab] = useState<'subtitles' | 'translation' | 'summary' | 'export' | 'chunks'>('subtitles');
+  const [activeTab, setActiveTab] = useState<'subtitles' | 'proofread' | 'translation' | 'summary' | 'export' | 'chunks'>('subtitles');
   const [currentTime, setCurrentTime] = useState<number>(0);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [copiedType, setCopiedType] = useState<string | null>(null);
@@ -70,11 +77,55 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
   const [selectedLangCode, setSelectedLangCode] = useState<string>('en');
   const [isTranslating, setIsTranslating] = useState<boolean>(false);
   const [translationDisplayMode, setTranslationDisplayMode] = useState<'bilingual' | 'translatedOnly'>('bilingual');
+  const [translationError, setTranslationError] = useState<string | null>(null);
+
+  // AI Proofreading & Semantic Correction State
+  const [proofreadMode, setProofreadMode] = useState<'typo' | 'semantic' | 'glossary'>('semantic');
+  const [proofreadVocabText, setProofreadVocabText] = useState<string>(() => {
+    if (project.customVocabulary && project.customVocabulary.length > 0) {
+      return project.customVocabulary.join('\n');
+    }
+    try {
+      return localStorage.getItem('audioscribe_custom_vocabulary') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [proofreadInstructions, setProofreadInstructions] = useState<string>('');
+  const [isProofreading, setIsProofreading] = useState<boolean>(false);
+  const [proofreadProgress, setProofreadProgress] = useState<{ current: number; total: number } | null>(null);
+  const [proofreadError, setProofreadError] = useState<string | null>(null);
+  const [proofreadSuccessBanner, setProofreadSuccessBanner] = useState<string | null>(null);
+  const [autoSyncSummaryAfterProofread, setAutoSyncSummaryAfterProofread] = useState<boolean>(true);
+  const [isSyncingSummary, setIsSyncingSummary] = useState<boolean>(false);
+  const [summarySyncError, setSummarySyncError] = useState<string | null>(null);
+  const [summarySyncNotice, setSummarySyncNotice] = useState<string | null>(null);
+  const [proofreadPreview, setProofreadPreview] = useState<{
+    correctedSegments: SubtitleSegment[];
+    correctedTranscript: string;
+    changes: ProofreadChange[];
+    modelUsed: string;
+    mode: 'typo' | 'semantic' | 'glossary';
+    proofreadAt: string;
+  } | null>(null);
+  const [selectedChangeIds, setSelectedChangeIds] = useState<Record<number, boolean>>({});
 
   // Editing Segment
   const [editingSegmentId, setEditingSegmentId] = useState<number | null>(null);
   const [editingText, setEditingText] = useState<string>('');
   const [convertedFeedback, setConvertedFeedback] = useState<boolean>(false);
+
+  // Sync proofreading vocabulary when switching projects
+  useEffect(() => {
+    if (project.customVocabulary && project.customVocabulary.length > 0) {
+      setProofreadVocabText(project.customVocabulary.join('\n'));
+    }
+    setProofreadPreview(null);
+    setProofreadError(null);
+    setProofreadSuccessBanner(null);
+    setSummarySyncError(null);
+    setSummarySyncNotice(null);
+  }, [project.id]);
 
   // One-click convert all subtitles and summary to Traditional Chinese
   const handleConvertToTraditional = () => {
@@ -154,46 +205,315 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
     setTimeout(() => setCopiedType(null), 2000);
   };
 
+  // Shared helper to build platform-aware API headers
+  const buildApiHeaders = (): Record<string, string> => {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    const activePlatform = apiConfig?.platform || 'gemini_api';
+    const activeKey =
+      activePlatform === 'agent_platform'
+        ? (apiConfig?.agentPlatformKey || apiConfig?.apiKey || '')
+        : (apiConfig?.geminiApiKey || apiConfig?.apiKey || '');
+
+    if (activeKey.trim()) {
+      headers['x-gemini-api-key'] = activeKey.trim();
+    }
+    if (apiConfig?.geminiApiKey?.trim()) {
+      headers['x-ai-studio-key'] = apiConfig.geminiApiKey.trim();
+    }
+    if (apiConfig?.agentPlatformKey?.trim()) {
+      headers['x-agent-platform-key'] = apiConfig.agentPlatformKey.trim();
+    }
+    headers['x-platform-type'] = activePlatform;
+
+    if (activePlatform === 'agent_platform') {
+      if (apiConfig?.gcpProjectId) {
+        headers['x-gcp-project-id'] = apiConfig.gcpProjectId;
+      }
+      if (apiConfig?.gcpLocation) {
+        headers['x-gcp-location'] = apiConfig.gcpLocation;
+      }
+      if (apiConfig?.customEndpoint) {
+        headers['x-custom-endpoint'] = apiConfig.customEndpoint;
+      }
+    }
+    return headers;
+  };
+
+  // Trigger AI Proofreading & Semantic Correction (Default: Gemini 4 Hydrogen)
+  // Batches up to 50 segments per request so long transcripts never exceed proxy timeouts
+  const handleRunProofread = async () => {
+    setIsProofreading(true);
+    setProofreadError(null);
+    setProofreadSuccessBanner(null);
+
+    const parsedVocab = Array.from(
+      new Set(
+        proofreadVocabText
+          .split(/[\n,，、;；]+/)
+          .map((t) => t.trim())
+          .filter((t) => t.length > 0)
+      )
+    ).slice(0, 200);
+
+    const CLIENT_BATCH_SIZE = 50;
+    const totalBatches = Math.max(1, Math.ceil(project.segments.length / CLIENT_BATCH_SIZE));
+    setProofreadProgress({ current: 1, total: totalBatches });
+
+    try {
+      const mergedSegments: SubtitleSegment[] = [];
+      const mergedChanges: ProofreadChange[] = [];
+      let lastModelUsed = 'gemini-4-hydrogen';
+      let lastProofreadAt = new Date().toISOString();
+
+      for (let b = 0; b < totalBatches; b++) {
+        setProofreadProgress({ current: b + 1, total: totalBatches });
+        const batchSegments = project.segments.slice(
+          b * CLIENT_BATCH_SIZE,
+          (b + 1) * CLIENT_BATCH_SIZE
+        );
+
+        const response = await fetch('/api/proofread', {
+          method: 'POST',
+          headers: buildApiHeaders(),
+          body: JSON.stringify({
+            segments: batchSegments,
+            fullTranscript: batchSegments.map((s) => s.text).join('\n'),
+            customVocabulary: parsedVocab,
+            mode: proofreadMode,
+            customInstructions: proofreadInstructions.trim() || undefined,
+            languageHint: project.sourceLanguage || 'zh-TW',
+          }),
+        });
+
+        const text = await response.text();
+        let result: any = null;
+        try {
+          result = JSON.parse(text);
+        } catch {
+          // Not valid JSON
+        }
+
+        if (!response.ok || !result || result.error || !Array.isArray(result.correctedSegments)) {
+          const isHtml = text.trimStart().startsWith('<');
+          const errorMsg =
+            result?.error ||
+            result?.message ||
+            (isHtml
+              ? `伺服器回應格式異常 (HTTP ${response.status})，請重新整理頁面後再試一次。`
+              : text.slice(0, 300)) ||
+            'AI 校對與字義修正失敗';
+          throw new Error(
+            totalBatches > 1 ? `第 ${b + 1}/${totalBatches} 批校對失敗：${errorMsg}` : errorMsg
+          );
+        }
+
+        mergedSegments.push(...result.correctedSegments);
+        if (Array.isArray(result.changes)) {
+          mergedChanges.push(...result.changes);
+        }
+        if (result.modelUsed) lastModelUsed = result.modelUsed;
+        if (result.proofreadAt) lastProofreadAt = result.proofreadAt;
+      }
+
+      const initialSelection: Record<number, boolean> = {};
+      mergedChanges.forEach((ch) => {
+        initialSelection[ch.segmentId] = true;
+      });
+
+      setSelectedChangeIds(initialSelection);
+      setProofreadPreview({
+        correctedSegments: mergedSegments.length > 0 ? mergedSegments : project.segments,
+        correctedTranscript: mergedSegments.map((s) => s.text).join('\n') || project.fullTranscript,
+        changes: mergedChanges,
+        modelUsed: lastModelUsed,
+        mode: proofreadMode,
+        proofreadAt: lastProofreadAt,
+      });
+    } catch (err: any) {
+      console.error('Proofread error:', err);
+      setProofreadError(err.message || 'AI 校對請求失敗，請確認 API 連線與金鑰狀態。');
+    } finally {
+      setIsProofreading(false);
+      setProofreadProgress(null);
+    }
+  };
+
+  // Regenerate & sync AI Summary from the latest segments & custom vocabulary
+  const handleRegenerateSummary = async (targetProject: TranscriptionProject = project) => {
+    setIsSyncingSummary(true);
+    setSummarySyncError(null);
+    setSummarySyncNotice(null);
+
+    try {
+      const latestTranscript =
+        targetProject.segments.map((s) => s.text).join('\n') || targetProject.fullTranscript;
+
+      const response = await fetch('/api/summarize', {
+        method: 'POST',
+        headers: buildApiHeaders(),
+        body: JSON.stringify({
+          transcript: latestTranscript,
+          segments: targetProject.segments,
+          customVocabulary: targetProject.customVocabulary || [],
+          language: targetProject.sourceLanguage || 'zh-TW',
+        }),
+      });
+
+      const text = await response.text();
+      let result: any = null;
+      try {
+        result = JSON.parse(text);
+      } catch {
+        // Not valid JSON
+      }
+
+      if (!response.ok || !result || !result.summary) {
+        const isHtml = text.trimStart().startsWith('<');
+        const errMsg =
+          result?.error ||
+          result?.message ||
+          (isHtml ? `伺服器回應異常 (HTTP ${response.status})` : text.slice(0, 200)) ||
+          '同步更新 AI 內容摘要失敗';
+        throw new Error(errMsg);
+      }
+
+      const syncedProject: TranscriptionProject = {
+        ...targetProject,
+        summary: result.summary,
+        proofreadRecord: targetProject.proofreadRecord
+          ? {
+              ...targetProject.proofreadRecord,
+              summarySynced: true,
+            }
+          : undefined,
+        updatedAt: new Date().toISOString(),
+      };
+
+      onUpdateProject(syncedProject);
+      const modelLabel = result.modelUsed ? `（模型：${result.modelUsed}）` : '';
+      setSummarySyncNotice(`已依據最新修正後的字幕同步更新 AI 內容摘要、要點與章節${modelLabel}。`);
+      return { ok: true as const, modelUsed: result.modelUsed as string | undefined };
+    } catch (err: any) {
+      console.error('Summary sync error:', err);
+      const msg = err.message || '同步更新 AI 內容摘要失敗，請稍後重試。';
+      setSummarySyncError(msg);
+      return { ok: false as const, error: msg };
+    } finally {
+      setIsSyncingSummary(false);
+    }
+  };
+
+  // Apply selected proofreading changes to project (saving snapshot for undo + auto-syncing AI Summary)
+  const handleApplyProofread = async () => {
+    if (!proofreadPreview) return;
+
+    const selectedChanges = proofreadPreview.changes.filter((ch) => selectedChangeIds[ch.segmentId]);
+    if (selectedChanges.length === 0) return;
+
+    const changeMap = new Map<number, string>();
+    selectedChanges.forEach((ch) => {
+      changeMap.set(ch.segmentId, ch.corrected);
+    });
+
+    const previousSegmentsSnapshot = project.segments.map((s) => ({ ...s }));
+    const previousTranscriptSnapshot = project.fullTranscript;
+    const previousSummarySnapshot = project.summary ? { ...project.summary } : undefined;
+
+    const updatedSegments = project.segments.map((seg) => {
+      if (changeMap.has(seg.id)) {
+        return {
+          ...seg,
+          text: changeMap.get(seg.id)!,
+        };
+      }
+      return seg;
+    });
+
+    const parsedVocab = Array.from(
+      new Set(
+        proofreadVocabText
+          .split(/[\n,，、;；]+/)
+          .map((t) => t.trim())
+          .filter((t) => t.length > 0)
+      )
+    ).slice(0, 200);
+
+    const updatedProject: TranscriptionProject = {
+      ...project,
+      segments: updatedSegments,
+      fullTranscript: updatedSegments.map((s) => s.text).join('\n'),
+      customVocabulary: parsedVocab.length > 0 ? parsedVocab : project.customVocabulary,
+      proofreadRecord: {
+        proofreadAt: proofreadPreview.proofreadAt,
+        modelUsed: proofreadPreview.modelUsed,
+        mode: proofreadPreview.mode,
+        changesCount: selectedChanges.length,
+        changes: selectedChanges,
+        summarySynced: false,
+        previousSegments: previousSegmentsSnapshot,
+        previousTranscript: previousTranscriptSnapshot,
+        previousSummary: previousSummarySnapshot,
+      },
+      updatedAt: new Date().toISOString(),
+    };
+
+    onUpdateProject(updatedProject);
+    setProofreadPreview(null);
+
+    if (autoSyncSummaryAfterProofread) {
+      setProofreadSuccessBanner(
+        `已套用 ${selectedChanges.length} 處 AI 校對修正，正在依最新字幕同步更新 AI 內容摘要與章節...`
+      );
+      const syncRes = await handleRegenerateSummary(updatedProject);
+      if (syncRes.ok) {
+        setProofreadSuccessBanner(
+          `已套用 ${selectedChanges.length} 處 AI 校對修正（模型：${proofreadPreview.modelUsed}），並已同步更新「AI 深度內容摘要」與章節時間軸！原始版本已備份可隨時還原。`
+        );
+      } else {
+        setProofreadSuccessBanner(
+          `已套用 ${selectedChanges.length} 處字幕修正，但內容摘要自動同步失敗（${syncRes.error}），您可至「AI 深度內容摘要」分頁手動點擊重新同步。`
+        );
+      }
+    } else {
+      setProofreadSuccessBanner(
+        `已套用 ${selectedChanges.length} 處 AI 校對修正（模型：${proofreadPreview.modelUsed}），原始版本已備份可隨時還原。`
+      );
+    }
+  };
+
+  // Restore project to the snapshot before last applied AI proofread (including previous summary)
+  const handleRestoreBeforeProofread = () => {
+    const prevSegs = project.proofreadRecord?.previousSegments;
+    if (!prevSegs || prevSegs.length === 0) return;
+
+    const updatedProject: TranscriptionProject = {
+      ...project,
+      segments: prevSegs,
+      fullTranscript:
+        project.proofreadRecord?.previousTranscript || prevSegs.map((s) => s.text).join('\n'),
+      summary: project.proofreadRecord?.previousSummary || project.summary,
+      proofreadRecord: undefined,
+      updatedAt: new Date().toISOString(),
+    };
+
+    onUpdateProject(updatedProject);
+    setProofreadPreview(null);
+    setSummarySyncNotice(null);
+    setSummarySyncError(null);
+    setProofreadSuccessBanner('已還原至 AI 校對前的原始字幕與內容摘要版本。');
+  };
+
   // Trigger Translation
   const handleTranslate = async (langCode: string) => {
     const langObj = SUPPORTED_LANGUAGES.find((l) => l.code === langCode);
     const langName = langObj ? langObj.name : langCode;
 
     setIsTranslating(true);
+    setTranslationError(null);
     try {
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      const activePlatform = apiConfig?.platform || 'gemini_api';
-      const activeKey =
-        activePlatform === 'agent_platform'
-          ? (apiConfig?.agentPlatformKey || apiConfig?.apiKey || '')
-          : (apiConfig?.geminiApiKey || apiConfig?.apiKey || '');
-
-      if (activeKey.trim()) {
-        headers['x-gemini-api-key'] = activeKey.trim();
-      }
-      if (apiConfig?.geminiApiKey?.trim()) {
-        headers['x-ai-studio-key'] = apiConfig.geminiApiKey.trim();
-      }
-      if (apiConfig?.agentPlatformKey?.trim()) {
-        headers['x-agent-platform-key'] = apiConfig.agentPlatformKey.trim();
-      }
-      headers['x-platform-type'] = activePlatform;
-
-      if (activePlatform === 'agent_platform') {
-        if (apiConfig?.gcpProjectId) {
-          headers['x-gcp-project-id'] = apiConfig.gcpProjectId;
-        }
-        if (apiConfig?.gcpLocation) {
-          headers['x-gcp-location'] = apiConfig.gcpLocation;
-        }
-        if (apiConfig?.customEndpoint) {
-          headers['x-custom-endpoint'] = apiConfig.customEndpoint;
-        }
-      }
-
       const response = await fetch('/api/translate-subtitles', {
         method: 'POST',
-        headers,
+        headers: buildApiHeaders(),
         body: JSON.stringify({
           segments: project.segments,
           targetLanguage: langCode,
@@ -229,7 +549,7 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
       onUpdateProject(updatedProject);
     } catch (err: any) {
       console.error('Translation error:', err);
-      alert(err.message || '字幕翻譯失敗，請確認 API 連線。');
+      setTranslationError(err.message || '字幕翻譯失敗，請確認 API 連線。');
     } finally {
       setIsTranslating(false);
     }
@@ -339,6 +659,24 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
         </button>
 
         <button
+          id="tab-proofread"
+          onClick={() => setActiveTab('proofread')}
+          className={`flex items-center space-x-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-medium transition-all whitespace-nowrap ${
+            activeTab === 'proofread'
+              ? 'bg-indigo-600 text-white shadow-md'
+              : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50'
+          }`}
+        >
+          <Wand2 className="w-4 h-4 text-cyan-300" />
+          <span>AI 校對與字義修正</span>
+          {project.proofreadRecord && (
+            <span className="px-1.5 py-0.2 rounded-full bg-emerald-500/25 text-emerald-200 text-[10px]">
+              已校對
+            </span>
+          )}
+        </button>
+
+        <button
           id="tab-translation"
           onClick={() => setActiveTab('translation')}
           className={`flex items-center space-x-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-medium transition-all whitespace-nowrap ${
@@ -367,6 +705,9 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
         >
           <Sparkles className="w-4 h-4" />
           <span>AI 深度內容摘要</span>
+          {isSyncingSummary && (
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-cyan-300" />
+          )}
         </button>
 
         <button
@@ -441,6 +782,16 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
                   連續逐字稿模式
                 </button>
               </div>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab('proofread')}
+                title="送交大語言模型 (Gemini 4 Hydrogen) 檢查錯字、同音誤聽與字義修正"
+                className="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-cyan-950/70 hover:bg-cyan-900/80 border border-cyan-600/40 text-cyan-200 text-xs transition-colors"
+              >
+                <Wand2 className="w-3.5 h-3.5 text-cyan-400" />
+                <span>AI 校對修正</span>
+              </button>
 
               <button
                 type="button"
@@ -624,9 +975,343 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
         </div>
       )}
 
+      {/* ---------------- TAB 1.5: AI PROOFREADING & SEMANTIC CORRECTION ---------------- */}
+      {activeTab === 'proofread' && (
+        <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-xl space-y-6">
+          {/* Header */}
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-slate-800">
+            <div>
+              <div className="flex items-center space-x-2 flex-wrap gap-y-1">
+                <h3 className="text-base font-bold text-white flex items-center space-x-2">
+                  <Wand2 className="w-5 h-5 text-cyan-400" />
+                  <span>AI 錯字與字義修正工作室</span>
+                </h3>
+                <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-500/35 text-cyan-300">
+                  預設模型：Gemini 4 Hydrogen
+                </span>
+              </div>
+              <p className="text-xs text-slate-400 mt-1">
+                將轉錄結果送交大語言模型進行錯別字、同音誤聽、專有名詞與語意流暢度校對（配額滿時自動降級至 Gemini 3.8 / 3.7 / 3.5 Flash），並保留完整時間軸與對照審閱。
+              </p>
+            </div>
+
+            {project.proofreadRecord?.previousSegments && (
+              <button
+                type="button"
+                onClick={handleRestoreBeforeProofread}
+                className="flex items-center space-x-1.5 px-3.5 py-2 rounded-xl bg-amber-950/50 hover:bg-amber-900/60 border border-amber-500/40 text-amber-200 text-xs font-semibold transition-colors shrink-0 self-start md:self-auto"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>還原至校對前版本</span>
+              </button>
+            )}
+          </div>
+
+          {/* Proofread Mode Selector */}
+          <div className="space-y-2">
+            <label className="text-xs font-semibold text-slate-300">選擇校對強度與模式</label>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              {[
+                {
+                  id: 'typo' as const,
+                  title: '錯別字與同音誤聽修正',
+                  desc: '僅修正語音辨識常見錯字、同音字與標點，最大程度保留原句口語用詞。',
+                },
+                {
+                  id: 'semantic' as const,
+                  title: '錯字＋字義流暢優化（推薦）',
+                  desc: '依上下文修正誤聽字詞、詞義不通與專有名詞，兼顧準確度與閱讀順暢度。',
+                },
+                {
+                  id: 'glossary' as const,
+                  title: '專有名詞詞庫嚴格對齊',
+                  desc: '以自訂詞彙清單為最高優先基準，強制將相近發音修正為指定術語與拼法。',
+                },
+              ].map((opt) => {
+                const isSelected = proofreadMode === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setProofreadMode(opt.id)}
+                    className={`p-3.5 rounded-xl border text-left transition-all ${
+                      isSelected
+                        ? 'bg-cyan-950/40 border-cyan-500 ring-1 ring-cyan-500/40 text-white'
+                        : 'bg-slate-950/60 border-slate-800 hover:border-slate-700 text-slate-300'
+                    }`}
+                  >
+                    <div className="text-xs font-bold flex items-center justify-between">
+                      <span>{opt.title}</span>
+                      {isSelected && <CheckCircle2 className="w-4 h-4 text-cyan-400 shrink-0" />}
+                    </div>
+                    <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">{opt.desc}</p>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Custom Vocabulary & Extra Instructions */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="space-y-1.5">
+              <label className="text-xs font-semibold text-slate-300 flex items-center space-x-1.5">
+                <BookOpen className="w-3.5 h-3.5 text-cyan-400" />
+                <span>校對參考自訂詞彙（可延續轉譯前詞庫或臨時補充）</span>
+              </label>
+              <textarea
+                rows={3}
+                value={proofreadVocabText}
+                onChange={(e) => setProofreadVocabText(e.target.value)}
+                placeholder={'每行一個詞彙或以逗號分隔，例如：\nGemini 4 Hydrogen, Vertex AI\n輝達 => NVIDIA'}
+                className="w-full bg-slate-950/90 border border-slate-700/80 rounded-xl px-3.5 py-2.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-500 leading-relaxed"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-xs font-semibold text-slate-300 flex items-center space-x-1.5">
+                <Edit3 className="w-3.5 h-3.5 text-indigo-400" />
+                <span>額外校對指示（選填）</span>
+              </label>
+              <textarea
+                rows={3}
+                value={proofreadInstructions}
+                onChange={(e) => setProofreadInstructions(e.target.value)}
+                placeholder="例如：這是一場半導體製程技術會議，請將英文縮寫統一大寫（如 CoWoS、HBM3E），並維持台灣科技業用語習慣。"
+                className="w-full bg-slate-950/90 border border-slate-700/80 rounded-xl px-3.5 py-2.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-indigo-500 leading-relaxed"
+              />
+            </div>
+          </div>
+
+          {/* Trigger Button & Last Record Meta */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+            <div className="text-xs text-slate-400">
+              {project.proofreadRecord ? (
+                <span className="inline-flex items-center space-x-1.5 text-emerald-300">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                  <span>
+                    上次已套用 {project.proofreadRecord.changesCount} 處修正（{project.proofreadRecord.modelUsed} ·{' '}
+                    {new Date(project.proofreadRecord.proofreadAt).toLocaleString('zh-TW')}）
+                  </span>
+                </span>
+              ) : (
+                <span>共 {project.segments.length} 句字幕待檢查，送出後可先逐條審閱差異再決定是否套用。</span>
+              )}
+            </div>
+
+            <button
+              id="btn-run-ai-proofread"
+              type="button"
+              disabled={isProofreading || project.segments.length === 0}
+              onClick={handleRunProofread}
+              className={`flex items-center justify-center space-x-2 px-5 py-2.5 rounded-xl text-xs font-semibold shadow-lg transition-all ${
+                isProofreading || project.segments.length === 0
+                  ? 'bg-slate-800 text-slate-500 cursor-not-allowed'
+                  : 'bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 text-white shadow-cyan-600/20'
+              }`}
+            >
+              {isProofreading ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>
+                    {proofreadProgress && proofreadProgress.total > 1
+                      ? `Gemini 4 Hydrogen 正在校對第 ${proofreadProgress.current} / ${proofreadProgress.total} 批...`
+                      : 'Gemini 4 Hydrogen 正在逐句校對與字義分析...'}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <Wand2 className="w-4 h-4" />
+                  <span>送交 Gemini 4 Hydrogen 進行 AI 校對</span>
+                </>
+              )}
+            </button>
+          </div>
+
+          {/* Inline Error & Success Banners */}
+          {proofreadError && (
+            <div className="p-3.5 rounded-xl bg-rose-950/50 border border-rose-500/40 text-rose-200 text-xs flex items-start space-x-2.5">
+              <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+              <span>{proofreadError}</span>
+            </div>
+          )}
+
+          {proofreadSuccessBanner && (
+            <div className="p-3.5 rounded-xl bg-emerald-950/50 border border-emerald-500/40 text-emerald-200 text-xs flex items-start space-x-2.5">
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+              <span>{proofreadSuccessBanner}</span>
+            </div>
+          )}
+
+          {/* Diff Review Panel */}
+          {proofreadPreview && (
+            <div className="space-y-4 pt-4 border-t border-slate-800">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-950/70 p-4 rounded-xl border border-cyan-500/30">
+                <div className="space-y-0.5">
+                  <div className="flex items-center space-x-2 flex-wrap gap-y-1">
+                    <span className="text-sm font-bold text-white">
+                      校對完成：共偵測到 {proofreadPreview.changes.length} 處建議修正
+                    </span>
+                    <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-indigo-500/20 border border-indigo-500/30 text-indigo-300">
+                      實際使用模型：{proofreadPreview.modelUsed}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    勾選您想套用的項目，點擊「套用已勾選的修正」後將同步更新逐字稿、匯出字幕與 AI 內容摘要（並保留一鍵還原備份）。
+                  </p>
+                  <label className="inline-flex items-center space-x-2 pt-1.5 text-xs text-cyan-200 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={autoSyncSummaryAfterProofread}
+                      onChange={(e) => setAutoSyncSummaryAfterProofread(e.target.checked)}
+                      className="rounded border-slate-600 text-cyan-500 focus:ring-cyan-500 w-3.5 h-3.5 cursor-pointer"
+                    />
+                    <span>套用修正後自動同步重新生成「AI 深度內容摘要」與章節（推薦）</span>
+                  </label>
+                </div>
+
+                {proofreadPreview.changes.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const allChecked = proofreadPreview.changes.every((c) => selectedChangeIds[c.segmentId]);
+                        const next: Record<number, boolean> = {};
+                        proofreadPreview.changes.forEach((c) => {
+                          next[c.segmentId] = !allChecked;
+                        });
+                        setSelectedChangeIds(next);
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs transition-colors"
+                    >
+                      {proofreadPreview.changes.every((c) => selectedChangeIds[c.segmentId]) ? '全部取消' : '全部勾選'}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setProofreadPreview(null)}
+                      className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-slate-200 text-xs transition-colors"
+                    >
+                      放棄預覽
+                    </button>
+
+                    <button
+                      id="btn-apply-proofread"
+                      type="button"
+                      disabled={
+                        isSyncingSummary ||
+                        proofreadPreview.changes.filter((c) => selectedChangeIds[c.segmentId]).length === 0
+                      }
+                      onClick={handleApplyProofread}
+                      className="flex items-center space-x-1.5 px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-800 disabled:text-slate-500 text-white text-xs font-semibold shadow-md transition-colors"
+                    >
+                      {isSyncingSummary ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Check className="w-3.5 h-3.5" />
+                      )}
+                      <span>
+                        套用已勾選的修正 (
+                        {proofreadPreview.changes.filter((c) => selectedChangeIds[c.segmentId]).length} 項)
+                      </span>
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {proofreadPreview.changes.length === 0 ? (
+                <div className="p-8 rounded-xl bg-slate-950/60 border border-slate-800 text-center space-y-2">
+                  <CheckCircle2 className="w-8 h-8 text-emerald-400 mx-auto" />
+                  <p className="text-sm font-semibold text-white">目前逐字稿內容相當準確，無需修正！</p>
+                  <p className="text-xs text-slate-400">
+                    若需進一步統一特定術語，可在上方補充「自訂詞彙」或「額外校對指示」後重新校對。
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-3 max-h-[540px] overflow-y-auto pr-2">
+                  {proofreadPreview.changes.map((change) => {
+                    const seg = project.segments.find((s) => s.id === change.segmentId);
+                    const isChecked = Boolean(selectedChangeIds[change.segmentId]);
+
+                    return (
+                      <div
+                        key={change.segmentId}
+                        className={`p-4 rounded-xl border transition-all ${
+                          isChecked
+                            ? 'bg-slate-950/80 border-cyan-500/40'
+                            : 'bg-slate-950/40 border-slate-800/70 opacity-65'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2 mb-2.5">
+                          <label className="flex items-center space-x-2.5 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={(e) =>
+                                setSelectedChangeIds((prev) => ({
+                                  ...prev,
+                                  [change.segmentId]: e.target.checked,
+                                }))
+                              }
+                              className="rounded border-slate-600 text-cyan-500 focus:ring-cyan-500 w-4 h-4 cursor-pointer"
+                            />
+                            <span className="font-mono text-xs font-bold text-slate-300">
+                              #{change.segmentId}
+                            </span>
+                            {seg && (
+                              <button
+                                type="button"
+                                onClick={() => handleSeek(seg.start)}
+                                className="font-mono text-[11px] px-2 py-0.5 rounded bg-slate-800 hover:bg-indigo-600/30 text-cyan-300 transition-colors flex items-center space-x-1"
+                                title="點擊跳轉至此句音訊核對原聲"
+                              >
+                                <Play className="w-3 h-3" />
+                                <span>
+                                  {seg.startTimeStr} → {seg.endTimeStr}
+                                </span>
+                              </button>
+                            )}
+                          </label>
+
+                          {change.reason && (
+                            <span className="text-[11px] px-2 py-0.5 rounded-md bg-indigo-500/15 border border-indigo-500/30 text-indigo-200">
+                              {change.reason}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="space-y-2 text-xs leading-relaxed">
+                          <div className="p-2.5 rounded-lg bg-rose-950/35 border border-rose-500/25 text-rose-200/90">
+                            <span className="text-[10px] font-bold uppercase tracking-wider text-rose-400 mr-2">
+                              原文
+                            </span>
+                            <span className="line-through decoration-rose-400/70">{change.original}</span>
+                          </div>
+                          <div className="p-2.5 rounded-lg bg-emerald-950/35 border border-emerald-500/30 text-emerald-100 font-medium">
+                            <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-400 mr-2">
+                              修正
+                            </span>
+                            <span>{change.corrected}</span>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* ---------------- TAB 2: MULTI-LANGUAGE TRANSLATION ---------------- */}
       {activeTab === 'translation' && (
         <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-xl space-y-6">
+          {translationError && (
+            <div className="p-3.5 rounded-xl bg-rose-950/50 border border-rose-500/40 text-rose-200 text-xs flex items-start space-x-2.5">
+              <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+              <span>{translationError}</span>
+            </div>
+          )}
           {/* Header & Language Select */}
           <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 pb-4 border-b border-slate-800">
             <div>
@@ -822,6 +1507,64 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
       {/* ---------------- TAB 3: AI SUMMARY & INSIGHTS ---------------- */}
       {activeTab === 'summary' && (
         <div className="space-y-6">
+          {/* Summary Sync Action Bar */}
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 sm:p-5 shadow-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <div className="flex items-center space-x-2 flex-wrap gap-y-1">
+                <h3 className="text-sm font-bold text-white flex items-center space-x-2">
+                  <Sparkles className="w-4 h-4 text-cyan-400" />
+                  <span>AI 深度內容摘要與章節分析</span>
+                </h3>
+                {project.proofreadRecord?.summarySynced && (
+                  <span className="text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-emerald-300">
+                    已與校對後字幕同步
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-slate-400 mt-0.5">
+                完成 AI 校對或手動修改字幕後，可隨時依據最新逐字稿與自訂詞彙重新同步摘要（預設使用 Gemini 4 Hydrogen）。
+              </p>
+            </div>
+
+            <button
+              id="btn-sync-summary"
+              type="button"
+              disabled={isSyncingSummary || project.segments.length === 0}
+              onClick={() => handleRegenerateSummary(project)}
+              className={`flex items-center justify-center space-x-2 px-4 py-2 rounded-xl text-xs font-semibold shadow-md transition-all shrink-0 ${
+                isSyncingSummary || project.segments.length === 0
+                  ? 'bg-slate-800 text-slate-500 cursor-not-allowed'
+                  : 'bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 text-white shadow-cyan-600/20'
+              }`}
+            >
+              {isSyncingSummary ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>正在同步更新內容摘要...</span>
+                </>
+              ) : (
+                <>
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>依最新字幕重新同步摘要</span>
+                </>
+              )}
+            </button>
+          </div>
+
+          {summarySyncError && (
+            <div className="p-3.5 rounded-xl bg-rose-950/50 border border-rose-500/40 text-rose-200 text-xs flex items-start space-x-2.5">
+              <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+              <span>{summarySyncError}</span>
+            </div>
+          )}
+
+          {summarySyncNotice && (
+            <div className="p-3.5 rounded-xl bg-emerald-950/50 border border-emerald-500/40 text-emerald-200 text-xs flex items-start space-x-2.5">
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+              <span>{summarySyncNotice}</span>
+            </div>
+          )}
+
           {project.summary ? (
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
               {/* Left Column: Executive Summary & Keypoints */}

@@ -214,6 +214,7 @@ export default function App() {
       audioDuration?: number;
       generateSummary?: boolean;
       fileName?: string;
+      customVocabulary?: string[];
     }
   ): Promise<{ ok: boolean; data?: any; error?: string; isAuthError?: boolean; status?: number }> => {
     try {
@@ -227,6 +228,9 @@ export default function App() {
 
       const headers = getRequestHeaders();
       headers['Content-Type'] = 'application/octet-stream';
+      if (params.customVocabulary && params.customVocabulary.length > 0) {
+        headers['x-custom-vocabulary'] = encodeURIComponent(params.customVocabulary.join('\n'));
+      }
 
       const res = await fetch(`/api/transcribe?${qs.toString()}`, {
         method: 'POST',
@@ -312,6 +316,7 @@ export default function App() {
     targetTranslationLang?: string;
     generateSummary: boolean;
     chunkDurationMinutes?: number;
+    customVocabulary?: string[];
   }) => {
     const {
       audioFile,
@@ -323,6 +328,7 @@ export default function App() {
       targetTranslationLang,
       generateSummary,
       chunkDurationMinutes = 3,
+      customVocabulary,
     } = config;
 
     const chunkDurationSec = Math.max(30, Math.round(chunkDurationMinutes * 60));
@@ -475,6 +481,7 @@ export default function App() {
               audioDuration: slice.duration,
               generateSummary: i === 0,
               fileName,
+              customVocabulary,
             });
 
             if (apiResult.ok) {
@@ -542,6 +549,7 @@ export default function App() {
           audioDuration: workingDuration,
           generateSummary: true,
           fileName,
+          customVocabulary,
         });
 
         if (!apiResult.ok) {
@@ -616,6 +624,7 @@ export default function App() {
         chunkDurationMinutes: shouldChunk ? chunkDurationMinutes : undefined,
         chunksMeta: shouldChunk ? chunksMeta : undefined,
         sourceLanguage: languageHint,
+        customVocabulary: customVocabulary && customVocabulary.length > 0 ? customVocabulary : undefined,
         fullTranscript: combinedTranscript,
         segments: allSegments,
         summary: finalSummary,
@@ -731,7 +740,7 @@ export default function App() {
       {/* Footer */}
       <footer className="border-t border-slate-900 bg-slate-950/80 py-6 text-center text-xs text-slate-500">
         <p>
-          AudioScribe & Subtitle Studio · Powered by Google Gemini 3.5 Transcribe · SRT / VTT / TXT / Markdown 匯出
+          AudioScribe & Subtitle Studio · Powered by Gemini 3.5 Transcribe & Gemini 4 Hydrogen · SRT / VTT / TXT / Markdown 匯出
         </p>
       </footer>
     </div>

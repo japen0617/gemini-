@@ -20,6 +20,8 @@ import {
   Key,
   Loader2,
   Check,
+  BookOpen,
+  X,
 } from 'lucide-react';
 import {
   getAudioMetadata,
@@ -41,6 +43,7 @@ interface AudioUploaderProps {
     targetTranslationLang?: string;
     generateSummary: boolean;
     chunkDurationMinutes?: number;
+    customVocabulary?: string[];
   }) => void;
   isProcessing: boolean;
   apiConfig?: ApiConfig;
@@ -86,6 +89,29 @@ export const AudioUploader: React.FC<AudioUploaderProps> = ({
     const parsed = saved ? parseFloat(saved) : 3;
     return ![1, 2, 3, 5, 10, 15].includes(parsed);
   });
+
+  // Pre-transcription Custom Vocabulary (domain terms, names, or "misheard => correct" pairs)
+  const [customVocabularyText, setCustomVocabularyText] = useState<string>(() => {
+    return localStorage.getItem('audioscribe_custom_vocabulary') || '';
+  });
+
+  const customVocabularyList = Array.from(
+    new Set(
+      customVocabularyText
+        .split(/[\n,，、;；]+/)
+        .map((term) => term.trim())
+        .filter((term) => term.length > 0)
+    )
+  ).slice(0, 200);
+
+  const handleVocabularyTextChange = (value: string) => {
+    setCustomVocabularyText(value);
+    try {
+      localStorage.setItem('audioscribe_custom_vocabulary', value);
+    } catch {
+      // Ignore storage quota errors
+    }
+  };
 
   // Recording state
   const [isRecording, setIsRecording] = useState<boolean>(false);
@@ -377,6 +403,7 @@ export const AudioUploader: React.FC<AudioUploaderProps> = ({
       targetTranslationLang: enableTranslation ? targetTranslationLang : undefined,
       generateSummary,
       chunkDurationMinutes,
+      customVocabulary: customVocabularyList.length > 0 ? customVocabularyList : undefined,
     });
   };
 
@@ -909,6 +936,67 @@ export const AudioUploader: React.FC<AudioUploaderProps> = ({
                   </>
                 )}
               </span>
+            </div>
+          )}
+        </div>
+
+        {/* Pre-Transcription Custom Vocabulary / Glossary */}
+        <div className="p-4 rounded-xl bg-slate-950/70 border border-slate-800/80 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-center space-x-2">
+              <div className="w-7 h-7 rounded-lg bg-cyan-500/10 text-cyan-400 flex items-center justify-center">
+                <BookOpen className="w-3.5 h-3.5" />
+              </div>
+              <div>
+                <span className="text-xs font-bold text-white">自訂詞彙／專有名詞詞庫 (轉譯前提示)</span>
+                <p className="text-[11px] text-slate-400">
+                  預先輸入專有名詞、人名、縮寫或「誤聽詞 =&gt; 正確詞」，讓語音轉錄更貼近實際內容（自動記憶）
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center space-x-2 self-start sm:self-auto">
+              <span className="text-xs font-mono px-2.5 py-1 rounded-lg bg-cyan-500/15 border border-cyan-500/30 text-cyan-300 font-bold">
+                已載入 {customVocabularyList.length} 筆詞彙
+              </span>
+              {customVocabularyText.trim() && (
+                <button
+                  type="button"
+                  onClick={() => handleVocabularyTextChange('')}
+                  className="text-xs px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-400 hover:text-rose-300 flex items-center space-x-1 transition-colors"
+                  title="清空自訂詞庫"
+                >
+                  <X className="w-3 h-3" />
+                  <span>清空</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          <textarea
+            id="custom-vocabulary-textarea"
+            rows={3}
+            value={customVocabularyText}
+            onChange={(e) => handleVocabularyTextChange(e.target.value)}
+            placeholder={'每行一個詞彙，或用逗號分隔。例如：\nGemini 4 Hydrogen, Vertex AI, Kubernetes\n台積電, 聯發科\n輝達 => NVIDIA'}
+            className="w-full bg-slate-900/90 border border-slate-700/80 rounded-xl px-3.5 py-2.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-500 focus:ring-1 focus:ring-cyan-500/40 leading-relaxed resize-y"
+          />
+
+          {customVocabularyList.length > 0 && (
+            <div className="flex flex-wrap gap-1.5 pt-0.5">
+              {customVocabularyList.slice(0, 12).map((term, idx) => (
+                <span
+                  key={`${term}-${idx}`}
+                  className="inline-flex items-center px-2 py-0.5 rounded-md bg-cyan-950/60 border border-cyan-500/30 text-[11px] text-cyan-200 font-medium"
+                >
+                  {term}
+                </span>
+              ))}
+              {customVocabularyList.length > 12 && (
+                <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-slate-800 border border-slate-700 text-[11px] text-slate-300 font-mono">
+                  +{customVocabularyList.length - 12} 筆
+                </span>
+              )}
             </div>
           )}
         </div>
