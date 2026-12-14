@@ -53,7 +53,50 @@ app.use(express.json({ limit: '100mb' }));
 app.use(express.urlencoded({ extended: true, limit: '100mb' }));
 app.use(express.raw({ type: 'application/octet-stream', limit: '30mb' }));
 
-// Interface for Platform Options
+// Strict allowlist of official Google Cloud Vertex AI locations
+const ALLOWED_GCP_LOCATIONS = new Set([
+  'global',
+  'us-central1',
+  'us-west1',
+  'us-east1',
+  'us-east4',
+  'asia-east1',
+  'asia-northeast1',
+  'asia-southeast1',
+  'asia-south1',
+  'europe-west1',
+  'europe-west4',
+]);
+
+// Official GCP project ID format: 6-30 chars, lowercase letters, digits, hyphens; starts with letter, ends with letter/digit
+const GCP_PROJECT_ID_REGEX = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
+
+function validateGcpLocation(rawLocation?: string): string {
+  const loc = (rawLocation || 'global').trim().toLowerCase();
+  if (!ALLOWED_GCP_LOCATIONS.has(loc)) {
+    const err: any = new Error(
+      `不支援的 GCP 部署區域「${rawLocation}」，請選擇官方支援的標準區域（例如 global、us-central1、asia-east1）。`
+    );
+    err.status = 400;
+    throw err;
+  }
+  return loc;
+}
+
+function validateGcpProjectId(rawProjectId?: string): string | undefined {
+  if (!rawProjectId || !rawProjectId.trim()) return undefined;
+  const projectId = rawProjectId.trim();
+  if (!GCP_PROJECT_ID_REGEX.test(projectId)) {
+    const err: any = new Error(
+      'GCP 專案 ID 格式不正確（僅限 6～30 字元小寫英文字母、數字與連字號，且須以小寫字母開頭）。'
+    );
+    err.status = 400;
+    throw err;
+  }
+  return projectId;
+}
+
+// Interface for Platform Options (strictly official Google endpoints only; caller-controlled proxy URLs are not permitted)
 interface PlatformConfig {
   apiKey?: string;
   geminiApiKey?: string;
@@ -61,7 +104,6 @@ interface PlatformConfig {
   platform?: 'auto' | 'gemini_api' | 'agent_platform';
   gcpProjectId?: string;
   gcpLocation?: string;
-  customEndpoint?: string;
 }
 
 // Extract Platform Config from request headers
@@ -71,8 +113,7 @@ function getPlatformConfigFromReq(req: express.Request): PlatformConfig {
   const genericApiKey = (req.headers['x-api-key'] || '') as string;
   const platform = (req.headers['x-platform-type'] || 'gemini_api') as 'auto' | 'gemini_api' | 'agent_platform';
   const gcpProjectId = (req.headers['x-gcp-project-id'] || '') as string;
-  const gcpLocation = (req.headers['x-gcp-location'] || 'us-central1') as string;
-  const customEndpoint = (req.headers['x-custom-endpoint'] || '') as string;
+  const gcpLocation = (req.headers['x-gcp-location'] || 'global') as string;
 
   // Resolve appropriate active key based on platform
   let activeKey = '';
@@ -89,14 +130,13 @@ function getPlatformConfigFromReq(req: express.Request): PlatformConfig {
     agentPlatformKey: agentPlatformKey.trim() || undefined,
     platform: platform || 'gemini_api',
     gcpProjectId: gcpProjectId.trim() || undefined,
-    gcpLocation: gcpLocation.trim() || 'us-central1',
-    customEndpoint: customEndpoint.trim() || undefined,
+    gcpLocation: gcpLocation.trim() || 'global',
   };
 }
 
-// Factory to create GoogleGenAI client with selected platform settings
+// Factory to create GoogleGenAI client strictly targeting official Google API endpoints
 function createGenAIClient(config: PlatformConfig): { client: GoogleGenAI; platform: 'gemini_api' | 'agent_platform'; endpointUrl: string } {
-  const { apiKey, geminiApiKey, agentPlatformKey, platform = 'gemini_api', gcpProjectId, gcpLocation = 'us-central1', customEndpoint } = config;
+  const { apiKey, geminiApiKey, agentPlatformKey, platform = 'gemini_api', gcpProjectId, gcpLocation = 'global' } = config;
 
   // Determine active platform
   let activePlatform: 'gemini_api' | 'agent_platform' = 'gemini_api';
@@ -119,31 +159,30 @@ function createGenAIClient(config: PlatformConfig): { client: GoogleGenAI; platf
   let client: GoogleGenAI;
 
   if (activePlatform === 'agent_platform') {
-    if (gcpProjectId) {
-      const loc = gcpLocation || 'global';
+    const validatedProjectId = validateGcpProjectId(gcpProjectId);
+    if (validatedProjectId) {
+      const loc = validateGcpLocation(gcpLocation);
       const isGlobal = loc === 'global';
-      endpointUrl = customEndpoint || (isGlobal ? 'https://aiplatform.googleapis.com' : `https://${loc}-aiplatform.googleapis.com`);
+      endpointUrl = isGlobal ? 'https://aiplatform.googleapis.com' : `https://${loc}-aiplatform.googleapis.com`;
       client = new GoogleGenAI({
         vertexai: true,
-        project: gcpProjectId,
+        project: validatedProjectId,
         location: loc,
         apiKey: resolvedKey,
         apiVersion: 'v1beta1',
         httpOptions: {
           headers: { 'User-Agent': 'aistudio-build' },
-          ...(customEndpoint ? { baseUrl: customEndpoint } : {}),
         },
       });
     } else {
       // Agent Platform / Vertex AI Express Mode: API key only (no project ID or location required)
-      endpointUrl = customEndpoint || 'https://aiplatform.googleapis.com';
+      endpointUrl = 'https://aiplatform.googleapis.com';
       client = new GoogleGenAI({
         vertexai: true,
         apiKey: resolvedKey,
         apiVersion: 'v1beta1',
         httpOptions: {
           headers: { 'User-Agent': 'aistudio-build' },
-          ...(customEndpoint ? { baseUrl: customEndpoint } : {}),
         },
       });
     }
@@ -1754,8 +1793,7 @@ app.post('/api/validate-key', async (req, res) => {
     platform = 'gemini_api',
     expectedType, // backward compat
     gcpProjectId,
-    gcpLocation = 'us-central1',
-    customEndpoint,
+    gcpLocation = 'global',
   } = req.body;
 
   const targetPlatform = platform || expectedType || 'gemini_api';
@@ -1788,7 +1826,6 @@ app.post('/api/validate-key', async (req, res) => {
       platform: targetPlatform,
       gcpProjectId: gcpProjectId ? String(gcpProjectId).trim() : undefined,
       gcpLocation: gcpProjectId ? (gcpLocation || 'global') : undefined,
-      customEndpoint: customEndpoint ? String(customEndpoint).trim() : undefined,
     });
     const testModels = getPlatformModels(activePlatform);
 

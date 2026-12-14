@@ -53,7 +53,6 @@ export const PlatformStatusBar: React.FC<PlatformStatusBarProps> = ({
           platform: activePlatform,
           gcpProjectId: isVertex ? apiConfig.gcpProjectId || undefined : undefined,
           gcpLocation: isVertex && apiConfig.gcpProjectId ? apiConfig.gcpLocation || 'global' : undefined,
-          customEndpoint: isVertex ? apiConfig.customEndpoint || undefined : undefined,
         }),
       });
 

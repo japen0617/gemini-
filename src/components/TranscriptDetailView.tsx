@@ -232,9 +232,6 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
       if (apiConfig?.gcpLocation) {
         headers['x-gcp-location'] = apiConfig.gcpLocation;
       }
-      if (apiConfig?.customEndpoint) {
-        headers['x-custom-endpoint'] = apiConfig.customEndpoint;
-      }
     }
     return headers;
   };

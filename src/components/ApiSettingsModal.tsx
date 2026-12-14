@@ -61,8 +61,7 @@ export const ApiSettingsModal: React.FC<ApiSettingsModalProps> = ({
 
   const [gcpProjectId, setGcpProjectId] = useState(apiConfig.gcpProjectId || '');
   const [gcpLocation, setGcpLocation] = useState(apiConfig.gcpLocation || 'global');
-  const [customEndpoint, setCustomEndpoint] = useState(apiConfig.customEndpoint || '');
-  const [showAdvanced, setShowAdvanced] = useState(Boolean(apiConfig.customEndpoint || apiConfig.gcpProjectId));
+  const [showAdvanced, setShowAdvanced] = useState(Boolean(apiConfig.gcpProjectId));
 
   const [isValidating, setIsValidating] = useState(false);
   const [savedSuccess, setSavedSuccess] = useState(false);
@@ -93,9 +92,6 @@ export const ApiSettingsModal: React.FC<ApiSettingsModalProps> = ({
       return 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-transcribe:generateContent';
     }
     if (selectedPlatform === 'agent_platform') {
-      if (customEndpoint.trim()) {
-        return customEndpoint.trim();
-      }
       if (gcpProjectId.trim()) {
         const loc = gcpLocation || 'global';
         const proj = gcpProjectId.trim();
@@ -128,7 +124,6 @@ export const ApiSettingsModal: React.FC<ApiSettingsModalProps> = ({
           platform: selectedPlatform,
           gcpProjectId: trimmedProjectId,
           gcpLocation: trimmedProjectId ? gcpLocation || 'global' : undefined,
-          customEndpoint: selectedPlatform === 'agent_platform' ? customEndpoint.trim() || undefined : undefined,
         }),
       });
 
@@ -145,7 +140,6 @@ export const ApiSettingsModal: React.FC<ApiSettingsModalProps> = ({
           detectedType: data.platform || data.detectedType || (selectedPlatform === 'agent_platform' ? 'agent_platform' : 'gemini_api'),
           gcpProjectId: trimmedProjectId,
           gcpLocation: trimmedProjectId ? gcpLocation || 'global' : undefined,
-          customEndpoint: selectedPlatform === 'agent_platform' ? customEndpoint.trim() || undefined : undefined,
           status: 'valid',
           message: data.message,
           latencyMs: data.latencyMs,
@@ -190,7 +184,6 @@ export const ApiSettingsModal: React.FC<ApiSettingsModalProps> = ({
       detectedType: selectedPlatform === 'agent_platform' ? 'agent_platform' : 'gemini_api',
       gcpProjectId: trimmedProjectId,
       gcpLocation: trimmedProjectId ? gcpLocation || 'global' : undefined,
-      customEndpoint: selectedPlatform === 'agent_platform' ? customEndpoint.trim() || undefined : undefined,
       status: 'valid',
       testedAt: new Date().toISOString(),
     };
@@ -225,7 +218,6 @@ export const ApiSettingsModal: React.FC<ApiSettingsModalProps> = ({
     setGeminiApiKey('');
     setAgentPlatformKey('');
     setGcpProjectId('');
-    setCustomEndpoint('');
     setValidationResult(null);
     onClearConfig();
   };
@@ -492,7 +484,7 @@ export const ApiSettingsModal: React.FC<ApiSettingsModalProps> = ({
                   className="text-xs text-slate-400 hover:text-slate-200 flex items-center space-x-1.5 py-1"
                 >
                   <ChevronRight className={`w-3.5 h-3.5 transition-transform ${showAdvanced ? 'rotate-90' : ''}`} />
-                  <span>進階選項（選填：GCP 專案 ID、部署區域、自訂代理端點）</span>
+                  <span>進階選項（選填：GCP 專案 ID、部署區域）</span>
                 </button>
 
                 {showAdvanced && (
@@ -528,17 +520,6 @@ export const ApiSettingsModal: React.FC<ApiSettingsModalProps> = ({
                           ))}
                         </select>
                       </div>
-                    </div>
-
-                    <div className="space-y-1.5">
-                      <label className="text-xs font-semibold text-slate-300">自訂端點 / API Proxy Gateway (選填)</label>
-                      <input
-                        type="text"
-                        value={customEndpoint}
-                        onChange={(e) => setCustomEndpoint(e.target.value)}
-                        placeholder="例如: https://my-custom-proxy.internal.net"
-                        className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-xs text-white font-mono placeholder:text-slate-500 focus:outline-none focus:border-purple-500 transition-colors"
-                      />
                     </div>
                   </div>
                 )}

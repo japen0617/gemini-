@@ -100,7 +100,6 @@ export interface ApiConfig {
   detectedType?: 'gemini_api' | 'agent_platform';
   gcpProjectId?: string;
   gcpLocation?: string;
-  customEndpoint?: string;
   selectedModel?: string;
   testedAt?: string;
   status?: 'valid' | 'invalid' | 'untested';

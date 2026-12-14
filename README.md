@@ -11,7 +11,7 @@ AudioScribe & Subtitle Studio 是一個以 React、Vite、Express 與 Google Gem
 - **轉譯後 AI 錯字與字義修正工作室**：支援將逐字稿與字幕送交預設的 **Gemini 4 Hydrogen** 大語言模型進行三種模式校對（錯別字與同音誤聽、錯字＋字義流暢優化、專有名詞詞庫嚴格對齊），提供逐句 Diff 差異對照、音訊跳轉核對原聲、勾選式套用與**一鍵還原至校對前版本**。
 - **雙平台獨立金鑰與端點管理**：
   - **Google AI Studio**：嚴格限定使用 `https://generativelanguage.googleapis.com/v1beta` 主端點，採用 `gemini-3.5-transcribe`。
-  - **Agent Platform / Vertex AI**：支援 API Key 直連模式（Express Mode），僅輸入 API Key 即可連線至 `aiplatform.googleapis.com`（GCP Project ID / Location / 自訂代理皆收合於選填進階選項），採用 `gemini-3.5-transcribe-preview`。
+  - **Agent Platform / Vertex AI**：支援 API Key 直連模式（Express Mode），僅輸入 API Key 即可連線至官方 `aiplatform.googleapis.com`（GCP Project ID 與合法部署區域皆收合於選填進階選項），採用 `gemini-3.5-transcribe-preview`。
   - Google AI Studio 與 Agent Platform 的 API Key 完全分開儲存，且不做金鑰前綴猜測（全面相容 `AQ...` 與各類金鑰格式）。
 - **智慧模型降級機制（Waterfall Cascade）**：文字校對、AI 摘要、多語言翻譯與轉錄備援預設優先使用 **`gemini-4-hydrogen`**，若遇到配額上限（429）或暫時性錯誤，依序自動降級至 `gemini-3.8-flash` → `gemini-3.7-flash` → `gemini-3.5-flash`。
 - **多語言翻譯與多元匯出**：支援翻譯成繁體中文、簡體中文、英文、日文、韓文、西班牙文、法文、德文、越南文、印尼文（含繁體正體轉換），並支援單一或一鍵打包匯出 SRT、雙語 SRT、WebVTT、TXT、Markdown、JSON 與 ZIP。
@@ -119,7 +119,7 @@ npm start      # 以 NODE_ENV=production 的方式啟動 dist/server.cjs
 | `POST` | `/api/sample-audio` | 產生或取得範例音訊 |
 | `POST` | `/api/validate-key` | 驗證金鑰與目標端點連線健康度與延遲 |
 
-自訂平台與金鑰設定透過 `x-gemini-api-key`、`x-ai-studio-key`、`x-agent-platform-key`、`x-platform-type`、`x-gcp-project-id`、`x-gcp-location`、`x-custom-endpoint` 與 `x-custom-vocabulary` headers 傳遞。
+自訂平台與金鑰設定透過 `x-gemini-api-key`、`x-ai-studio-key`、`x-agent-platform-key`、`x-platform-type`、`x-gcp-project-id`、`x-gcp-location` 與 `x-custom-vocabulary` headers 傳遞；所有對外連線均嚴格鎖定於官方 Google 端點。
 
 ## 金鑰與資料安全
 
@@ -142,7 +142,8 @@ npm start      # 以 NODE_ENV=production 的方式啟動 dist/server.cjs
 
 ## 更新日誌 (Changelog)
 
-### 2026-12 — 新增自訂詞庫、AI 校對修正工作室、摘要自動同步與 Gemini 4 Hydrogen 預設模型
+### 2026-12 — 安全性強化、自訂詞庫、AI 校對修正工作室、摘要自動同步與 Gemini 4 Hydrogen 預設模型
+- **安全性強化（鎖定官方連線端點）**：移除請求與介面可任意覆寫自訂代理端點（`x-custom-endpoint` / `customEndpoint`）的機制，所有後端 SDK 請求嚴格限制僅連線至 Google 官方端點（`generativelanguage.googleapis.com/v1beta` 與官方 `aiplatform.googleapis.com`），並新增 GCP 部署區域白名單與專案 ID 格式驗證，避免伺服器預設金鑰被導向非官方主機。
 - **字幕校正後自動同步 AI 內容摘要**：套用 AI 錯字與字義修正時，預設會自動以修正後的時間軸字幕與自訂詞彙重新生成「AI 深度內容摘要」、關鍵要點、待辦清單與章節時間軸；一鍵還原也會同步復原校對前的摘要版本，並於「AI 深度內容摘要」分頁提供「依最新字幕重新同步摘要」按鈕。
 - **新增轉譯前自訂詞彙功能**：在音訊上傳設定區加入「自訂詞彙／專有名詞詞庫」，支援多行／逗號分隔與 `誤聽詞 => 正確詞` 格式並自動記憶於 localStorage，轉錄時透過 `x-custom-vocabulary` 注入至語音轉錄提示詞。
 - **新增轉譯後 AI 錯字與字義修正功能**：新增後端 `POST /api/proofread` 端點與前端「AI 校對與字義修正」分頁（支援每 50 句自動分批避免逾時），提供「錯別字與同音誤聽」、「錯字＋字義流暢優化」、「專有名詞詞庫嚴格對齊」三種模式、逐條差異對照、點擊時間戳播放核對、勾選套用與一鍵還原。
