@@ -476,7 +476,7 @@ export default function App() {
               languageHint,
               offsetSeconds: slice.startSec,
               audioDuration: slice.duration,
-              generateSummary: i === 0,
+              generateSummary: slices.length === 1 && generateSummary,
               fileName,
               customVocabulary,
             });
@@ -569,10 +569,12 @@ export default function App() {
       setCurrentStepIndex(stepIdx);
       updateStep('summary', 'in_progress', 'AI 正在分析核心論點與章節標記...');
 
-      // If needed, generate or refine summary for large files
-      if (!finalSummary && combinedTranscript) {
+      // Generate complete summary across ALL voice-aligned segments when chunked or missing
+      if (generateSummary && !finalSummary && (allSegments.length > 0 || combinedTranscript)) {
         const sumResult = await safeApiPost('/api/summarize', {
           transcript: combinedTranscript,
+          segments: allSegments,
+          customVocabulary,
           fileName,
         });
         if (sumResult.ok && sumResult.data?.summary) {
@@ -712,6 +714,23 @@ export default function App() {
             apiConfig={apiConfig}
             onBack={() => setCurrentView('dashboard')}
             onUpdateProject={handleUpdateProject}
+            onRetranscribe={
+              activeAudioBlob
+                ? () => {
+                    handleStartProcessing({
+                      audioFile: activeAudioBlob,
+                      fileName: selectedProject.fileName,
+                      mimeType: activeAudioBlob.type || selectedProject.mimeType || 'audio/wav',
+                      duration: selectedProject.duration,
+                      isOver30Minutes: selectedProject.duration > 1800,
+                      languageHint: selectedProject.sourceLanguage || 'zh-TW',
+                      generateSummary: true,
+                      chunkDurationMinutes: selectedProject.chunkDurationMinutes || 3,
+                      customVocabulary: selectedProject.customVocabulary,
+                    });
+                  }
+                : undefined
+            }
           />
         ) : (
           <Dashboard

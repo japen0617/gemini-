@@ -752,9 +752,506 @@ app.get('/api/health', (req, res) => {
   res.json({ status: 'ok', timestamp: new Date().toISOString() });
 });
 
+interface ParsedPcm16Wav {
+  buffer: Buffer;
+  numChannels: number;
+  sampleRate: number;
+  bitsPerSample: number;
+  dataOffset: number;
+  dataSize: number;
+  bytesPerFrame: number;
+  totalFrames: number;
+  durationSec: number;
+}
+
+interface SpeechRegion {
+  start: number;
+  end: number;
+}
+
+interface VadAlignmentWindow {
+  index: number;
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+  /** Speech regions relative to this window's startSec (0.00 .. durationSec) */
+  relRegions: SpeechRegion[];
+}
+
 /**
- * 1. Transcribe audio with gemini-3.5-transcribe (with gemini-3.8-flash -> gemini-3.7-flash -> gemini-3.5-flash fallback cascade)
- * Supports offsetSeconds for chunked audio
+ * Parse a standard RIFF/WAVE PCM16 buffer into exact sample geometry (<1ms).
+ */
+function parsePcm16Wav(wavBuffer: Buffer): ParsedPcm16Wav | null {
+  try {
+    if (!wavBuffer || wavBuffer.length < 44) return null;
+    if (wavBuffer.toString('ascii', 0, 4) !== 'RIFF' || wavBuffer.toString('ascii', 8, 12) !== 'WAVE') {
+      return null;
+    }
+
+    let offset = 12;
+    let audioFormat = 1;
+    let numChannels = 1;
+    let sampleRate = 16000;
+    let bitsPerSample = 16;
+    let dataOffset = -1;
+    let dataSize = 0;
+
+    while (offset + 8 <= wavBuffer.length) {
+      const chunkId = wavBuffer.toString('ascii', offset, offset + 4);
+      const chunkSize = wavBuffer.readUInt32LE(offset + 4);
+      const chunkDataStart = offset + 8;
+
+      if (chunkId === 'fmt ' && chunkSize >= 16 && chunkDataStart + 16 <= wavBuffer.length) {
+        audioFormat = wavBuffer.readUInt16LE(chunkDataStart);
+        numChannels = wavBuffer.readUInt16LE(chunkDataStart + 2);
+        sampleRate = wavBuffer.readUInt32LE(chunkDataStart + 4);
+        bitsPerSample = wavBuffer.readUInt16LE(chunkDataStart + 14);
+      } else if (chunkId === 'data') {
+        dataOffset = chunkDataStart;
+        dataSize = Math.min(chunkSize, wavBuffer.length - chunkDataStart);
+        break;
+      }
+
+      if (chunkSize === 0 && chunkId !== 'data') break;
+      offset = chunkDataStart + chunkSize + (chunkSize % 2);
+    }
+
+    if (
+      audioFormat !== 1 ||
+      bitsPerSample !== 16 ||
+      sampleRate <= 0 ||
+      numChannels <= 0 ||
+      dataOffset < 0 ||
+      dataSize <= 0
+    ) {
+      return null;
+    }
+
+    const bytesPerFrame = numChannels * 2;
+    const totalFrames = Math.floor(dataSize / bytesPerFrame);
+    const durationSec = totalFrames / sampleRate;
+    if (durationSec <= 0.15) return null;
+
+    return {
+      buffer: wavBuffer,
+      numChannels,
+      sampleRate,
+      bitsPerSample,
+      dataOffset,
+      dataSize,
+      bytesPerFrame,
+      totalFrames,
+      durationSec,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Losslessly slice a sub-clip [startSec, endSec] from a parsed PCM16 WAV with sample-exact boundaries (<0.5ms).
+ */
+function slicePcm16Wav(
+  wav: ParsedPcm16Wav,
+  startSec: number,
+  endSec: number
+): { buffer: Buffer; actualStartSec: number; actualEndSec: number; durationSec: number } {
+  const startFrame = Math.max(0, Math.min(wav.totalFrames, Math.floor(startSec * wav.sampleRate)));
+  const endFrame = Math.max(startFrame, Math.min(wav.totalFrames, Math.ceil(endSec * wav.sampleRate)));
+  const frameCount = endFrame - startFrame;
+  const pcmByteLength = frameCount * wav.bytesPerFrame;
+
+  const out = Buffer.allocUnsafe(44 + pcmByteLength);
+  out.write('RIFF', 0, 'ascii');
+  out.writeUInt32LE(36 + pcmByteLength, 4);
+  out.write('WAVE', 8, 'ascii');
+  out.write('fmt ', 12, 'ascii');
+  out.writeUInt32LE(16, 16);
+  out.writeUInt16LE(1, 20);
+  out.writeUInt16LE(wav.numChannels, 22);
+  out.writeUInt32LE(wav.sampleRate, 24);
+  out.writeUInt32LE(wav.sampleRate * wav.bytesPerFrame, 28);
+  out.writeUInt16LE(wav.bytesPerFrame, 32);
+  out.writeUInt16LE(16, 34);
+  out.write('data', 36, 'ascii');
+  out.writeUInt32LE(pcmByteLength, 40);
+
+  const srcStart = wav.dataOffset + startFrame * wav.bytesPerFrame;
+  wav.buffer.copy(out, 44, srcStart, srcStart + pcmByteLength);
+
+  const actualStartSec = startFrame / wav.sampleRate;
+  const actualEndSec = endFrame / wav.sampleRate;
+  return {
+    buffer: out,
+    actualStartSec,
+    actualEndSec,
+    durationSec: actualEndSec - actualStartSec,
+  };
+}
+
+/**
+ * Adaptive PCM16 Waveform Voice Activity Detection (VAD) + Short-Window Packager.
+ * 1. Measures 25ms RMS energy across the entire PCM16 waveform with dynamic noise-floor & dual-threshold hysteresis.
+ * 2. Detects every genuine speech region and skips leading, trailing, and mid-audio silence pauses.
+ * 3. Splits long uninterrupted speech at quietest breath dips and packages active speech into
+ *    short sample-locked windows (<= 32s, splitting whenever a silent gap >= 1.8s occurs) so
+ *    timeline drift can NEVER accumulate across the audio.
+ */
+function detectVadAlignmentWindows(
+  wav: ParsedPcm16Wav,
+  maxWindowSec = 32,
+  hardPauseSplitSec = 1.8
+): { windows: VadAlignmentWindow[]; allRegions: SpeechRegion[]; isSilentAudio: boolean } {
+  const frameSec = 0.025; // 25ms frames (40 fps)
+  const samplesPerFrame = Math.max(1, Math.floor(wav.sampleRate * frameSec));
+  const numFrames = Math.ceil(wav.totalFrames / samplesPerFrame);
+  const rms = new Float32Array(numFrames);
+  const stride = wav.sampleRate >= 32000 ? 2 : 1;
+
+  for (let w = 0; w < numFrames; w++) {
+    const startSample = w * samplesPerFrame;
+    const endSample = Math.min(wav.totalFrames, startSample + samplesPerFrame);
+    let sumSq = 0;
+    let count = 0;
+    for (let f = startSample; f < endSample; f += stride) {
+      const bytePos = wav.dataOffset + f * wav.bytesPerFrame;
+      let sampleSum = 0;
+      for (let ch = 0; ch < wav.numChannels; ch++) {
+        sampleSum += wav.buffer.readInt16LE(bytePos + ch * 2) / 32768;
+      }
+      const mono = sampleSum / wav.numChannels;
+      sumSq += mono * mono;
+      count++;
+    }
+    rms[w] = count > 0 ? Math.sqrt(sumSq / count) : 0;
+  }
+
+  // Estimate noise floor (15th percentile) & speech level (92nd percentile)
+  const sorted = Float32Array.from(rms).sort();
+  const noiseFloor = sorted[Math.floor(sorted.length * 0.15)] || 0;
+  const speechRef = sorted[Math.floor(sorted.length * 0.92)] || 0;
+  const peakRms = sorted[sorted.length - 1] || 0;
+
+  if (peakRms < 0.004 || speechRef < 0.003) {
+    return { windows: [], allRegions: [], isSilentAudio: true };
+  }
+
+  const dynamicRange = Math.max(0, speechRef - noiseFloor);
+  let onsetThreshold: number;
+  let offsetThreshold: number;
+
+  if (dynamicRange < 0.005) {
+    // Near-constant background level (e.g. loud continuous music bed)
+    onsetThreshold = Math.max(0.01, speechRef * 0.45);
+    offsetThreshold = Math.max(0.006, speechRef * 0.30);
+  } else {
+    onsetThreshold = Math.max(0.010, Math.min(0.075, noiseFloor + dynamicRange * 0.14));
+    offsetThreshold = Math.max(0.006, Math.min(0.050, noiseFloor + dynamicRange * 0.07));
+  }
+
+  // Dual-threshold hysteresis VAD state machine
+  const minOnsetFrames = 3; // 75ms sustained onset
+  const minSilenceFrames = 13; // 325ms silence ends a speech region
+  const rawRegions: SpeechRegion[] = [];
+
+  let inSpeech = false;
+  let regionStartFrame = 0;
+  let consecutiveActive = 0;
+  let consecutiveSilent = 0;
+
+  for (let w = 0; w < numFrames; w++) {
+    const val = rms[w];
+    if (!inSpeech) {
+      if (val >= onsetThreshold) {
+        consecutiveActive++;
+        if (consecutiveActive >= minOnsetFrames) {
+          inSpeech = true;
+          regionStartFrame = w - minOnsetFrames + 1;
+          consecutiveSilent = 0;
+        }
+      } else {
+        consecutiveActive = 0;
+      }
+    } else {
+      if (val >= offsetThreshold) {
+        consecutiveSilent = 0;
+      } else {
+        consecutiveSilent++;
+        if (consecutiveSilent >= minSilenceFrames) {
+          const regionEndFrame = w - consecutiveSilent + 1;
+          const start = regionStartFrame * frameSec;
+          const end = Math.min(wav.durationSec, regionEndFrame * frameSec);
+          if (end - start >= 0.18) {
+            rawRegions.push({ start, end });
+          }
+          inSpeech = false;
+          consecutiveActive = 0;
+          consecutiveSilent = 0;
+        }
+      }
+    }
+  }
+
+  if (inSpeech) {
+    const start = regionStartFrame * frameSec;
+    const end = wav.durationSec;
+    if (end - start >= 0.18) {
+      rawRegions.push({ start, end });
+    }
+  }
+
+  if (rawRegions.length === 0) {
+    // Fallback to whole audio if signal was continuous/soft
+    const fullRegion: SpeechRegion = { start: 0, end: Number(wav.durationSec.toFixed(2)) };
+    rawRegions.push(fullRegion);
+  }
+
+  // Add subtle acoustic lead-in / lead-out padding and merge tiny residual gaps < 0.22s
+  const leadIn = 0.08;
+  const leadOut = 0.12;
+  const paddedRegions: SpeechRegion[] = [];
+  for (const r of rawRegions) {
+    const s = Math.max(0, Number((r.start - leadIn).toFixed(2)));
+    const e = Math.min(wav.durationSec, Number((r.end + leadOut).toFixed(2)));
+    const prev = paddedRegions[paddedRegions.length - 1];
+    if (prev && s - prev.end < 0.22) {
+      prev.end = Math.max(prev.end, e);
+    } else {
+      paddedRegions.push({ start: s, end: e });
+    }
+  }
+
+  // Sub-split any continuous speech region > 28s at the quietest 125ms breath dip
+  const findQuietestDip = (fromSec: number, toSec: number): number => {
+    const fStart = Math.max(2, Math.floor(fromSec / frameSec));
+    const fEnd = Math.min(numFrames - 3, Math.floor(toSec / frameSec));
+    if (fEnd <= fStart) return Number(((fromSec + toSec) / 2).toFixed(2));
+    let bestEnergy = Infinity;
+    let bestFrame = Math.floor((fStart + fEnd) / 2);
+    for (let f = fStart; f <= fEnd; f++) {
+      // 5-frame (125ms) local energy average
+      const e5 = (rms[f - 2] + rms[f - 1] + rms[f] + rms[f + 1] + rms[f + 2]) / 5;
+      if (e5 < bestEnergy) {
+        bestEnergy = e5;
+        bestFrame = f;
+      }
+    }
+    return Number((bestFrame * frameSec).toFixed(2));
+  };
+
+  const normalizedRegions: SpeechRegion[] = [];
+  for (const r of paddedRegions) {
+    let cur = r.start;
+    while (r.end - cur > 28) {
+      const dip = findQuietestDip(cur + 18, Math.min(r.end - 4, cur + 28));
+      if (dip <= cur + 2 || dip >= r.end - 1) break;
+      normalizedRegions.push({ start: Number(cur.toFixed(2)), end: dip });
+      cur = dip;
+    }
+    normalizedRegions.push({ start: Number(cur.toFixed(2)), end: Number(r.end.toFixed(2)) });
+  }
+
+  // Package speech regions into short sample-locked windows (<= maxWindowSec),
+  // ALWAYS starting a new window after any mid-audio silence >= hardPauseSplitSec
+  const windows: VadAlignmentWindow[] = [];
+  let winRegions: SpeechRegion[] = [];
+
+  const flushWindow = () => {
+    if (winRegions.length === 0) return;
+    const winStart = winRegions[0].start;
+    const winEnd = winRegions[winRegions.length - 1].end;
+    const dur = Math.max(0.2, Number((winEnd - winStart).toFixed(2)));
+    windows.push({
+      index: windows.length,
+      startSec: winStart,
+      endSec: winEnd,
+      durationSec: dur,
+      relRegions: winRegions.map((rg) => ({
+        start: Math.max(0, Number((rg.start - winStart).toFixed(2))),
+        end: Math.min(dur, Number((rg.end - winStart).toFixed(2))),
+      })),
+    });
+    winRegions = [];
+  };
+
+  for (const reg of normalizedRegions) {
+    if (winRegions.length === 0) {
+      winRegions.push(reg);
+      continue;
+    }
+    const winStart = winRegions[0].start;
+    const prevReg = winRegions[winRegions.length - 1];
+    const gap = reg.start - prevReg.end;
+    const projectedDur = reg.end - winStart;
+
+    if (gap >= hardPauseSplitSec || projectedDur > maxWindowSec) {
+      flushWindow();
+      winRegions.push(reg);
+    } else {
+      winRegions.push(reg);
+    }
+  }
+  flushWindow();
+
+  return { windows, allRegions: normalizedRegions, isSilentAudio: false };
+}
+
+/**
+ * Deterministically snap window-relative subtitle timestamps onto active VAD speech regions
+ * so no subtitle sits inside a silent gap and all boundaries remain strictly chronological.
+ */
+function snapSegmentsToVadRegions(
+  rawSegments: Array<{ start: number; end: number; text: string; speaker?: string }>,
+  relRegions: SpeechRegion[],
+  winDur: number
+): Array<{ start: number; end: number; text: string; speaker?: string }> {
+  if (!rawSegments.length) return [];
+  if (!relRegions.length) {
+    return rawSegments.map((s) => ({
+      ...s,
+      start: Math.max(0, Math.min(winDur - 0.2, s.start)),
+      end: Math.max(Math.min(winDur, s.start + 0.3), Math.min(winDur, s.end)),
+    }));
+  }
+
+  const findRegionContaining = (t: number): number => {
+    for (let i = 0; i < relRegions.length; i++) {
+      if (t >= relRegions[i].start - 0.05 && t <= relRegions[i].end + 0.05) return i;
+    }
+    return -1;
+  };
+
+  const snapped = rawSegments.map((seg) => {
+    let s = Number.isFinite(seg.start) ? Math.max(0, Math.min(winDur, seg.start)) : 0;
+    let e = Number.isFinite(seg.end) ? Math.max(s + 0.25, Math.min(winDur, seg.end)) : Math.min(winDur, s + 2.5);
+    const origDur = Math.max(0.3, e - s);
+
+    // If start falls inside a silent gap between two active regions, snap to the appropriate active boundary
+    if (findRegionContaining(s) === -1) {
+      for (let r = 0; r < relRegions.length - 1; r++) {
+        const gapStart = relRegions[r].end;
+        const gapEnd = relRegions[r + 1].start;
+        if (s > gapStart && s < gapEnd) {
+          if (e <= gapEnd + 0.2) {
+            // Segment belongs to the end of region r
+            e = gapStart;
+            s = Math.max(relRegions[r].start, Number((e - origDur).toFixed(2)));
+          } else {
+            // Segment starts at the beginning of region r+1
+            s = gapEnd;
+            e = Math.max(s + 0.3, Math.min(winDur, e));
+          }
+          break;
+        }
+      }
+      if (s < relRegions[0].start) s = relRegions[0].start;
+      const lastReg = relRegions[relRegions.length - 1];
+      if (s > lastReg.end) s = Math.max(lastReg.start, lastReg.end - 0.4);
+    }
+
+    // If end falls inside a silent gap, trim trailing silence cleanly
+    if (findRegionContaining(e) === -1) {
+      for (let r = 0; r < relRegions.length - 1; r++) {
+        const gapStart = relRegions[r].end;
+        const gapEnd = relRegions[r + 1].start;
+        if (e > gapStart && e < gapEnd) {
+          if (s < gapStart) {
+            e = Math.max(s + 0.25, gapStart);
+          } else {
+            s = gapEnd;
+            e = Math.min(relRegions[r + 1].end, Math.max(s + 0.3, s + origDur));
+          }
+          break;
+        }
+      }
+      const lastReg = relRegions[relRegions.length - 1];
+      if (e > lastReg.end) e = Math.max(s + 0.25, lastReg.end);
+    }
+
+    return {
+      ...seg,
+      start: Number(Math.max(0, Math.min(winDur - 0.2, s)).toFixed(2)),
+      end: Number(Math.max(Math.min(winDur, s + 0.25), Math.min(winDur, e)).toFixed(2)),
+    };
+  });
+
+  // Since the window was trimmed precisely to relRegions[0].start === 0,
+  // anchor Segment #1 if the model placed an unnecessary phantom delay at the start of the window
+  if (snapped.length > 0 && relRegions[0].start <= 0.05 && snapped[0].start > 0.65 && snapped[0].start < relRegions[0].end - 0.3) {
+    snapped[0].start = 0;
+  }
+
+  // Enforce strict monotonic, non-overlapping order
+  for (let i = 1; i < snapped.length; i++) {
+    if (snapped[i].start < snapped[i - 1].end) {
+      if (snapped[i].start < snapped[i - 1].start + 0.2) {
+        snapped[i].start = Number(Math.min(winDur - 0.25, snapped[i - 1].end).toFixed(2));
+      } else {
+        // Trim previous end slightly at midpoint to prevent overlap
+        snapped[i - 1].end = Number(Math.max(snapped[i - 1].start + 0.2, snapped[i].start).toFixed(2));
+      }
+    }
+    if (snapped[i].end <= snapped[i].start + 0.2) {
+      snapped[i].end = Number(Math.min(winDur, snapped[i].start + 0.45).toFixed(2));
+    }
+  }
+
+  return snapped;
+}
+
+/**
+ * Fallback sentence distribution strictly across active VAD speech regions (skipping all silence gaps).
+ */
+function distributeSentencesAcrossVadRegions(
+  text: string,
+  relRegions: SpeechRegion[],
+  winDur: number
+): Array<{ start: number; end: number; text: string }> {
+  const sentences = text
+    .split(/(?<=[。！？.!?\n])/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (sentences.length === 0) return [];
+
+  const activeRegions = relRegions.length > 0 ? relRegions : [{ start: 0, end: winDur }];
+  const totalSpeechSec = activeRegions.reduce((acc, r) => acc + Math.max(0.1, r.end - r.start), 0) || 1;
+  const totalChars = sentences.reduce((acc, s) => acc + Math.max(1, s.length), 0) || 1;
+
+  // Map a cumulative speech-time coordinate [0, totalSpeechSec] -> actual window clock time
+  const speechTimeToWindowSec = (st: number): number => {
+    let remaining = Math.max(0, Math.min(totalSpeechSec, st));
+    for (const r of activeRegions) {
+      const len = Math.max(0.1, r.end - r.start);
+      if (remaining <= len) {
+        return Number((r.start + remaining).toFixed(2));
+      }
+      remaining -= len;
+    }
+    return Number(activeRegions[activeRegions.length - 1].end.toFixed(2));
+  };
+
+  let cursorSpeech = 0;
+  return sentences.map((st) => {
+    const share = (Math.max(1, st.length) / totalChars) * totalSpeechSec;
+    const start = speechTimeToWindowSec(cursorSpeech);
+    cursorSpeech += share;
+    const end = Math.max(Number((start + 0.3).toFixed(2)), speechTimeToWindowSec(cursorSpeech));
+    return { start, end: Math.min(winDur, end), text: st };
+  });
+}
+
+function formatSecondsToClock(seconds: number): string {
+  const safe = Math.max(0, Math.floor(seconds));
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+/**
+ * 1. Transcribe audio using Waveform VAD short-window lossless slicing + gemini-3.5-transcribe
+ *    + per-window multimodal audio-grounded alignment (gemini-4-hydrogen -> 3.8 -> 3.7 -> 3.5).
+ *    Every 10-32s window is anchored to exact PCM16 sample time so drift cannot accumulate.
  */
 app.post('/api/transcribe', async (req, res) => {
   try {
@@ -858,20 +1355,21 @@ ${customVocabList.map((term) => `- ${term}`).join('\n')}`
     else if (normalizedMime.includes('aac')) normalizedMime = 'audio/aac';
     else if (normalizedMime.includes('m4a') || normalizedMime.includes('mp4')) normalizedMime = 'audio/mp4';
 
+    const rawAudioBuffer: Buffer | null = isBinaryUpload
+      ? (req.body as Buffer)
+      : cleanBase64
+      ? Buffer.from(cleanBase64, 'base64')
+      : null;
+
+    const parsedWav = normalizedMime === 'audio/wav' && rawAudioBuffer ? parsePcm16Wav(rawAudioBuffer) : null;
+    const effectiveDuration = parsedWav ? Number(parsedWav.durationSec.toFixed(2)) : estimatedDuration;
+
     const platformConfig = getPlatformConfigFromReq(req);
-    const { client: ai, platform: activePlatform, endpointUrl } = createGenAIClient(platformConfig);
+    const { client: ai, platform: activePlatform } = createGenAIClient(platformConfig);
     const models = getPlatformModels(activePlatform);
-
-    // Step 1: Transcription with platform-aware models and retry
-    const audioPart = {
-      inlineData: {
-        mimeType: normalizedMime,
-        data: cleanBase64,
-      },
-    };
-
     const isTradChinese = isTraditionalChineseHint(languageHint);
 
+    // Build shared verbatim transcription prompt
     let transcriptionPrompt = '';
     if (isTradChinese) {
       transcriptionPrompt = `Please transcribe this audio recording accurately verbatim.
@@ -879,95 +1377,336 @@ CRITICAL LANGUAGE AND SCRIPT DIRECTIVE:
 1. Target language: Traditional Chinese (繁體中文 / 臺灣正體，zh-TW).
 2. SCRIPT REQUIREMENT: You MUST transcribe and output all Chinese words EXCLUSIVELY in Traditional Chinese characters (正體繁體字).
 3. STRICTLY PROHIBITED: Do NOT output Simplified Chinese characters under any circumstances (禁止輸出簡體字。例如請將「这个、发、会、电脑、软件、视频、质量、数据」寫為「這個、發、會、電腦、軟體、影片、品質、數據」等正體繁體字).
-4. Use standard Traditional Chinese full-width punctuation (，。！？：；「」『』).${vocabDirective}
-Output the complete verbatim transcription text.`;
+4. Use standard Traditional Chinese full-width punctuation (，。！？：；「」『』).
+5. If this clip contains ONLY silence, tone, or non-speech background noise with zero spoken words, return an empty string.${vocabDirective}
+Output ONLY the verbatim spoken text.`;
     } else if (languageHint) {
-      transcriptionPrompt = `Please transcribe this audio recording accurately.
-Include all spoken words, sentences, punctuation, and natural phrasing. The expected primary language is ${languageHint}.${vocabDirective}
-Output the complete verbatim transcription text.`;
+      transcriptionPrompt = `Please transcribe this audio recording accurately verbatim.
+Include all spoken words, sentences, punctuation, and natural phrasing. The expected primary language is ${languageHint}.
+If this clip contains ONLY silence or non-speech noise with zero spoken words, return an empty string.${vocabDirective}
+Output ONLY the verbatim spoken text.`;
     } else {
-      transcriptionPrompt = `Please transcribe this audio recording accurately.
-Include all spoken words, sentences, punctuation, and natural phrasing. Preserve original language, punctuation, and speaker nuances.${vocabDirective}
-Output the complete verbatim transcription text.`;
+      transcriptionPrompt = `Please transcribe this audio recording accurately verbatim.
+Include all spoken words, sentences, punctuation, and natural phrasing. Preserve original language, punctuation, and speaker nuances.
+If this clip contains ONLY silence or non-speech noise with zero spoken words, return an empty string.${vocabDirective}
+Output ONLY the verbatim spoken text.`;
     }
 
-    let fullTranscript = '';
-    let lastApiError: any = null;
+    // Helper: Transcribe one audio clip with platform-aware model + fallbacks
+    const transcribeClip = async (
+      clipAudioPart: { inlineData: { mimeType: string; data: string } }
+    ): Promise<{ text: string; error?: any }> => {
+      let clipText = '';
+      let lastErr: any = null;
 
-    // Attempt 1: Transcribe with platform-appropriate model
-    try {
-      const transcribeResponse = await generateContentWithRetry(
-        ai,
-        {
-          model: models.transcribe,
-          contents: [audioPart, transcriptionPrompt],
-        },
-        4,
-        platformConfig.apiKey
-      );
-      fullTranscript = transcribeResponse.text?.trim() || '';
-    } catch (transcribeErr: any) {
-      lastApiError = transcribeErr;
-      console.info(`[Transcribe] Initial model ${models.transcribe} reached fallback: ${transcribeErr?.status || transcribeErr?.code || 'attempted'}`);
-    }
-
-    // Attempt 2: Fallback to multimodal general model (gemini-4-hydrogen -> 3.8 -> 3.7 -> 3.5) if Attempt 1 failed
-    if (!fullTranscript && models.fallback !== models.transcribe) {
       try {
-        const fallbackPromptText = isTradChinese
-          ? `Transcribe all speech in this audio file verbatim strictly in TRADITIONAL CHINESE (繁體中文 / 臺灣正體，zh-TW). 
-MANDATORY: You MUST write strictly in Traditional Chinese characters (正體字). Never use Simplified Chinese characters (禁止簡體字).${vocabDirective}
-If speech is present, provide the exact verbatim transcription. 
-If no clear human speech is found (e.g. tone, music, background noise), describe the audio content concisely in Traditional Chinese (e.g., [背景音效與提示音頻] or [無人聲純音訊片段]). 
-Never return an empty response.`
-          : `Transcribe all speech in this audio file verbatim. ${languageHint ? `Language: ${languageHint}.` : ''}${vocabDirective}
-If speech is present, provide the exact verbatim transcription. 
-If no clear human speech is found (e.g. tone, music, background noise), describe the audio content concisely in Traditional Chinese (e.g., [背景音效與提示音頻] or [無人聲純音訊片段]). 
-Never return an empty response.`;
-
-        const fallbackResponse = await generateContentWithRetry(
+        const resp = await generateContentWithRetry(
           ai,
           {
-            model: models.fallback,
-            contents: [
-              audioPart,
-              fallbackPromptText,
-            ],
+            model: models.transcribe,
+            contents: [clipAudioPart, transcriptionPrompt],
           },
           4,
           platformConfig.apiKey
         );
-        fullTranscript = fallbackResponse.text?.trim() || '';
-      } catch (fallbackErr: any) {
-        lastApiError = fallbackErr;
-        console.info(`[Transcribe] Fallback model ${models.fallback} status: ${fallbackErr?.status || fallbackErr?.code || 'attempted'}`);
+        clipText = resp.text?.trim() || '';
+      } catch (err: any) {
+        lastErr = err;
+        console.info(`[Transcribe] Model ${models.transcribe} reached fallback: ${err?.status || err?.code || 'attempted'}`);
       }
-    }
 
-    // Attempt 3: If activePlatform was agent_platform and failed, try standard Google AI Studio v1beta client with gemini-3.5-transcribe
-    if (!fullTranscript && activePlatform === 'agent_platform') {
-      try {
-        const standardAi = new GoogleGenAI({
-          apiKey: platformConfig.geminiApiKey || platformConfig.apiKey || process.env.GEMINI_API_KEY || '',
-          apiVersion: 'v1beta',
-          httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-        });
-        const standardResponse = await generateContentWithRetry(
-          standardAi,
-          {
-            model: 'gemini-3.5-transcribe',
-            contents: [audioPart, transcriptionPrompt],
+      if (!clipText && models.fallback !== models.transcribe) {
+        try {
+          const fallbackPromptText = isTradChinese
+            ? `Transcribe all human speech in this audio clip verbatim strictly in TRADITIONAL CHINESE (繁體中文 / 臺灣正體，zh-TW). Never use Simplified Chinese characters.${vocabDirective}\nIf there is NO human speech at all, output strictly "NO_SPEECH".`
+            : `Transcribe all human speech in this audio clip verbatim. ${languageHint ? `Language: ${languageHint}.` : ''}${vocabDirective}\nIf there is NO human speech at all, output strictly "NO_SPEECH".`;
+
+          const fbResp = await generateContentWithRetry(
+            ai,
+            {
+              model: models.fallback,
+              contents: [clipAudioPart, fallbackPromptText],
+              config: { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } },
+            },
+            3,
+            platformConfig.apiKey
+          );
+          const candidate = fbResp.text?.trim() || '';
+          clipText = candidate === 'NO_SPEECH' ? '' : candidate;
+        } catch (fbErr: any) {
+          lastErr = fbErr;
+        }
+      }
+
+      if (!clipText && activePlatform === 'agent_platform' && lastErr) {
+        try {
+          const standardAi = new GoogleGenAI({
+            apiKey: platformConfig.geminiApiKey || platformConfig.apiKey || process.env.GEMINI_API_KEY || '',
+            apiVersion: 'v1beta',
+            httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+          });
+          const stdResp = await generateContentWithRetry(
+            standardAi,
+            {
+              model: 'gemini-3.5-transcribe',
+              contents: [clipAudioPart, transcriptionPrompt],
+            },
+            2
+          );
+          clipText = stdResp.text?.trim() || '';
+        } catch (stdErr: any) {
+          lastErr = stdErr;
+        }
+      }
+
+      return { text: clipText, error: clipText ? undefined : lastErr };
+    };
+
+    const segmentOnlySchema = {
+      type: Type.OBJECT,
+      properties: {
+        segments: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              start: { type: Type.NUMBER, description: 'Clip-relative start time in seconds (0 to clip duration)' },
+              end: { type: Type.NUMBER, description: 'Clip-relative end time in seconds (0 to clip duration)' },
+              text: { type: Type.STRING, description: 'Exact spoken subtitle text' },
+              speaker: { type: Type.STRING, description: 'Optional speaker label' },
+            },
+            required: ['start', 'end', 'text'],
           },
-          3
+        },
+      },
+      required: ['segments'],
+    };
+
+    // Helper: Align a short clip's verbatim transcript to its exact spoken timestamps using multimodal audio + VAD regions
+    const alignClipWithAudio = async (
+      clipAudioPart: { inlineData: { mimeType: string; data: string } },
+      clipTranscript: string,
+      clipDur: number,
+      relRegions: SpeechRegion[]
+    ): Promise<Array<{ start: number; end: number; text: string; speaker?: string }>> => {
+      const regionsListing =
+        relRegions.length > 0
+          ? relRegions
+              .map((r, i) => `  - Voice Region #${i + 1}: ${r.start.toFixed(2)}s to ${r.end.toFixed(2)}s (duration ${(r.end - r.start).toFixed(2)}s)`)
+              .join('\n')
+          : `  - Active Clip: 0.00s to ${clipDur.toFixed(2)}s`;
+
+      const alignPrompt = `LISTEN CAREFULLY to this short ${clipDur.toFixed(2)}-second audio clip and align the verbatim transcript below to the EXACT spoken timestamps in the audio.
+
+Verbatim transcript for this clip:
+"""
+${clipTranscript}
+"""
+
+MEASURED ACOUSTIC VOICE REGIONS (CLIP-RELATIVE 0.00s to ${clipDur.toFixed(2)}s):
+${regionsListing}
+
+STRICT VOICE-SYNCHRONIZATION RULES:
+1. All \`start\` and \`end\` timestamps MUST be clip-relative seconds in [0.00, ${clipDur.toFixed(2)}] matching the EXACT moment each phrase is spoken in the attached audio.
+2. Every subtitle segment MUST lie strictly inside the measured Voice Regions above—NEVER place spoken text inside silent gaps between Voice Regions.
+3. Break long speech regions into concise, natural subtitle cues (1-2 lines, typically 2.0 to 5.5 seconds each) in exact chronological order, covering 100% of the verbatim transcript with ZERO overlaps.
+4. Keep wording faithful to the verbatim transcript.${isTradChinese ? '\n5. CRITICAL: All subtitle text MUST be written strictly in Traditional Chinese (正體繁體中文, zh-TW). Never output Simplified Chinese.' : ''}${vocabDirective}
+
+Return ONLY valid JSON: { "segments": [{ "start": number, "end": number, "text": string, "speaker": string }] }`;
+
+      try {
+        const alignResp = await generateContentWithRetry(
+          ai,
+          {
+            model: models.general,
+            contents: [clipAudioPart, alignPrompt],
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              responseMimeType: 'application/json',
+              responseSchema: segmentOnlySchema,
+            },
+          },
+          2,
+          platformConfig.apiKey
         );
-        fullTranscript = standardResponse.text?.trim() || '';
-      } catch (stdErr: any) {
-        lastApiError = stdErr;
-        console.info(`[Transcribe] Standard AI Studio fallback attempted: ${stdErr?.status || stdErr?.code}`);
+        const parsed = JSON.parse(alignResp.text?.trim() || '{}');
+        if (Array.isArray(parsed.segments) && parsed.segments.length > 0) {
+          return snapSegmentsToVadRegions(parsed.segments, relRegions, clipDur);
+        }
+      } catch (alignErr: any) {
+        console.info(`[VAD-Align] Multimodal short-window alignment fallback: ${alignErr?.status || alignErr?.code || 'attempted'}`);
+      }
+
+      // Deterministic waveform-locked fallback: distribute sentences strictly across active VAD speech regions
+      return distributeSentencesAcrossVadRegions(clipTranscript, relRegions, clipDur);
+    };
+
+    let fullTranscript = '';
+    const collectedGlobalSegments: Array<{ start: number; end: number; text: string; speaker?: string }> = [];
+    let fatalApiError: any = null;
+    let vadWindowCount = 0;
+
+    // ---------------- PRIMARY PATH: Sample-Accurate PCM16 VAD Short-Window Pipeline ----------------
+    if (parsedWav) {
+      const { windows, isSilentAudio } = detectVadAlignmentWindows(parsedWav, 32, 1.8);
+      vadWindowCount = windows.length;
+      console.info(
+        `[VAD-Transcribe] Audio ${effectiveDuration.toFixed(2)}s (offset ${timeOffset.toFixed(2)}s) -> ${windows.length} sample-locked speech windows`
+      );
+
+      if (isSilentAudio || windows.length === 0) {
+        fullTranscript = '';
+      } else {
+        // Process windows in controlled concurrency=2 batches (preserves exact order, avoids RPM spikes)
+        const windowResults: Array<{
+          transcript: string;
+          segments: Array<{ start: number; end: number; text: string; speaker?: string }>;
+          error?: any;
+        }> = new Array(windows.length);
+
+        const concurrency = 2;
+        let nextIdx = 0;
+
+        const worker = async (workerId: number) => {
+          if (workerId > 0) {
+            await new Promise((r) => setTimeout(r, 250));
+          }
+          while (true) {
+            const idx = nextIdx++;
+            if (idx >= windows.length || fatalApiError) break;
+
+            const win = windows[idx];
+            const sliced = slicePcm16Wav(parsedWav, win.startSec, win.endSec);
+            const clipAudioPart = {
+              inlineData: {
+                mimeType: 'audio/wav',
+                data: sliced.buffer.toString('base64'),
+              },
+            };
+
+            const tr = await transcribeClip(clipAudioPart);
+            if (tr.error) {
+              const formatted = formatApiError(tr.error);
+              if (formatted.isAuthError) {
+                fatalApiError = tr.error;
+                break;
+              }
+            }
+
+            if (!tr.text) {
+              windowResults[idx] = { transcript: '', segments: [], error: tr.error };
+              continue;
+            }
+
+            // Recompute relative regions against exact sample-snapped actualStartSec
+            const actualRelRegions: SpeechRegion[] = win.relRegions.map((rg) => ({
+              start: Math.max(0, Number((win.startSec + rg.start - sliced.actualStartSec).toFixed(2))),
+              end: Math.min(
+                sliced.durationSec,
+                Number((win.startSec + rg.end - sliced.actualStartSec).toFixed(2))
+              ),
+            }));
+
+            const alignedRel = await alignClipWithAudio(
+              clipAudioPart,
+              tr.text,
+              sliced.durationSec,
+              actualRelRegions
+            );
+
+            // Anchor directly to sample-exact global timeline: timeOffset + sliced.actualStartSec + relSec
+            const globalSegs = alignedRel.map((seg) => ({
+              start: Number((timeOffset + sliced.actualStartSec + seg.start).toFixed(2)),
+              end: Number(
+                Math.max(
+                  timeOffset + sliced.actualStartSec + seg.start + 0.25,
+                  timeOffset + sliced.actualStartSec + seg.end
+                ).toFixed(2)
+              ),
+              text: seg.text,
+              speaker: seg.speaker,
+            }));
+
+            windowResults[idx] = { transcript: tr.text, segments: globalSegs };
+          }
+        };
+
+        await Promise.all(
+          Array.from({ length: Math.min(concurrency, windows.length) }, (_, wId) => worker(wId))
+        );
+
+        if (fatalApiError) {
+          const formatted = formatApiError(fatalApiError);
+          return res.status(formatted.status).json({
+            error: formatted.message,
+            code: formatted.code,
+            isAuthError: formatted.isAuthError,
+          });
+        }
+
+        const transcriptParts: string[] = [];
+        let firstNonFatalErr: any = null;
+        for (const wr of windowResults) {
+          if (!wr) continue;
+          if (wr.error && !firstNonFatalErr) firstNonFatalErr = wr.error;
+          if (wr.transcript) transcriptParts.push(wr.transcript);
+          if (wr.segments.length > 0) collectedGlobalSegments.push(...wr.segments);
+        }
+
+        fullTranscript = transcriptParts.join('\n');
+        if (!fullTranscript && firstNonFatalErr && !sampleMatch) {
+          const formatted = formatApiError(firstNonFatalErr);
+          return res.status(formatted.status).json({
+            error: formatted.message,
+            code: formatted.code,
+            isAuthError: formatted.isAuthError,
+          });
+        }
+      }
+    } else {
+      // ---------------- FALLBACK PATH: Non-WAV audio (rare fallback if browser decode failed) ----------------
+      const audioPart = {
+        inlineData: {
+          mimeType: normalizedMime,
+          data: cleanBase64,
+        },
+      };
+      const tr = await transcribeClip(audioPart);
+      if (!tr.text && sampleMatch) {
+        return res.json({
+          fullTranscript: sampleMatch.fullTranscript,
+          segments: sampleMatch.segments,
+          summary: sampleMatch.summary,
+          duration: sampleMatch.duration,
+          offsetSeconds: timeOffset,
+          isSampleBenchmark: true,
+        });
+      }
+      if (!tr.text && tr.error) {
+        const formatted = formatApiError(tr.error);
+        return res.status(formatted.status).json({
+          error: formatted.message,
+          code: formatted.code,
+          isAuthError: formatted.isAuthError,
+        });
+      }
+      fullTranscript = tr.text;
+      if (fullTranscript) {
+        const alignedRel = await alignClipWithAudio(audioPart, fullTranscript, effectiveDuration, [
+          { start: 0, end: effectiveDuration },
+        ]);
+        for (const seg of alignedRel) {
+          collectedGlobalSegments.push({
+            start: Number((timeOffset + seg.start).toFixed(2)),
+            end: Number(Math.max(timeOffset + seg.start + 0.25, timeOffset + seg.end).toFixed(2)),
+            text: seg.text,
+            speaker: seg.speaker,
+          });
+        }
       }
     }
 
-    // If both failed: check if it's sample benchmark fallback
+    // If benchmark preset matched and no live transcript returned
     if (!fullTranscript && sampleMatch) {
       return res.json({
         fullTranscript: sampleMatch.fullTranscript,
@@ -979,180 +1718,27 @@ Never return an empty response.`;
       });
     }
 
-    // If failed and auth or rate-limit error on custom audio, return structured error
-    if (!fullTranscript && lastApiError) {
-      const formatted = formatApiError(lastApiError);
-      return res.status(formatted.status).json({
-        error: formatted.message,
-        code: formatted.code,
-        isAuthError: formatted.isAuthError,
-      });
-    }
-
-    // Attempt 3: Safety fallback if audio had no detectable speech
+    // Final safety if chunk had zero speech
     if (!fullTranscript) {
-      fullTranscript = '語音轉錄完成（音訊中包含背景音效或測試訊號，請確認麥克風或音訊輸入音量）。';
+      fullTranscript = '';
     }
 
-    // Step 2: Generate timestamped subtitle segments and structured analysis
-    let parsedData: { segments?: any[]; summary?: any } = { segments: [], summary: null };
-
-    try {
-      if (generateSummary) {
-        // Full segmentation and executive summary
-        const segmentAndSummaryPrompt = `Given this exact transcript:
-"""
-${fullTranscript}
-"""
-
-Total audio chunk duration is approximately ${estimatedDuration} seconds, starting at global offset ${timeOffset} seconds.
-
-Please perform two tasks:
-1. Break this transcript down into natural subtitle segments with timestamps.
-   - For each segment, provide start (in seconds, starting from offset ${timeOffset}), end (in seconds), and the exact spoken text.
-   - Keep each subtitle segment concise (1 to 2 lines, around 3 to 7 seconds duration).
-2. Generate a comprehensive structured summary in Traditional Chinese (繁體中文):
-   - executiveSummary: A clear, high-level overview of what was discussed.
-   - keyPoints: A list of 3-6 crucial key takeaways.
-   - actionItems: A list of actionable next steps, decisions, or recommendations mentioned (or implied).
-   - chapters: 2-5 chronological topic chapters with title, timestamp (seconds), timestampStr (e.g. "00:01:30"), and brief description.
-   - keywords: 4-8 core topical keywords or tags.
-   - toneAndSentiment: Tone description (e.g. 專業正式、輕鬆幽默、教學導向).
-   - targetAudience: Target audience description.
-
-${isTradChinese ? '【絕對強制字體規範】：所有 subtitle segment text 與 structured summary 內容，必須一律使用「正體繁體中文（Traditional Chinese, zh-TW）」，嚴格禁止輸出任何簡體字。' : ''}${vocabDirective}
-
-Return ONLY valid JSON matching this schema.`;
-
-        const structuredResponse = await generateContentWithRetry(
-          ai,
-          {
-            model: models.general,
-            contents: segmentAndSummaryPrompt,
-            config: {
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  segments: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        start: { type: Type.NUMBER, description: 'Start time in seconds' },
-                        end: { type: Type.NUMBER, description: 'End time in seconds' },
-                        text: { type: Type.STRING, description: 'Subtitle text' },
-                        speaker: { type: Type.STRING, description: 'Optional speaker name or id' },
-                      },
-                      required: ['start', 'end', 'text'],
-                    },
-                  },
-                  summary: {
-                    type: Type.OBJECT,
-                    properties: {
-                      executiveSummary: { type: Type.STRING },
-                      keyPoints: { type: Type.ARRAY, items: { type: Type.STRING } },
-                      actionItems: { type: Type.ARRAY, items: { type: Type.STRING } },
-                      chapters: {
-                        type: Type.ARRAY,
-                        items: {
-                          type: Type.OBJECT,
-                          properties: {
-                            title: { type: Type.STRING },
-                            timestamp: { type: Type.NUMBER },
-                            timestampStr: { type: Type.STRING },
-                            description: { type: Type.STRING },
-                          },
-                          required: ['title', 'timestamp', 'timestampStr', 'description'],
-                        },
-                      },
-                      keywords: { type: Type.ARRAY, items: { type: Type.STRING } },
-                      toneAndSentiment: { type: Type.STRING },
-                      targetAudience: { type: Type.STRING },
-                    },
-                    required: ['executiveSummary', 'keyPoints', 'actionItems', 'chapters', 'keywords'],
-                  },
-                },
-                required: ['segments', 'summary'],
-              },
-            },
-          },
-          2,
-          platformConfig.apiKey
-        );
-
-        parsedData = JSON.parse(structuredResponse.text?.trim() || '{}');
-      } else {
-        // Lightweight segment-only timestamp breakdown (saves tokens & rate limits for slice chunks)
-        const segmentOnlyPrompt = `Given this transcript:
-"""
-${fullTranscript}
-"""
-Total chunk duration: ${estimatedDuration} seconds, starting from offset ${timeOffset} seconds.
-Break this down into subtitle segments with start, end timestamps and text.
-${isTradChinese ? 'CRITICAL: The text of every subtitle segment MUST be written strictly in Traditional Chinese characters (正體繁體中文, zh-TW). Do NOT output Simplified Chinese characters.' : ''}${vocabDirective}
-Return ONLY JSON: { "segments": [{ "start": number, "end": number, "text": string }] }`;
-
-        const structuredResponse = await generateContentWithRetry(
-          ai,
-          {
-            model: models.general,
-            contents: segmentOnlyPrompt,
-            config: {
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  segments: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        start: { type: Type.NUMBER },
-                        end: { type: Type.NUMBER },
-                        text: { type: Type.STRING },
-                      },
-                      required: ['start', 'end', 'text'],
-                    },
-                  },
-                },
-                required: ['segments'],
-              },
-            },
-          },
-          2,
-          platformConfig.apiKey
-        );
-
-        parsedData = JSON.parse(structuredResponse.text?.trim() || '{}');
+    // Enforce global chronological monotonicity across all merged windows
+    collectedGlobalSegments.sort((a, b) => a.start - b.start);
+    for (let i = 1; i < collectedGlobalSegments.length; i++) {
+      if (collectedGlobalSegments[i].start < collectedGlobalSegments[i - 1].end) {
+        collectedGlobalSegments[i].start = Number(collectedGlobalSegments[i - 1].end.toFixed(2));
       }
-    } catch (parseOrModelErr: any) {
-      console.info('[Segmentation] Structured AI parsing switched to algorithmic subtitle alignment fallback');
-    }
-
-    // Format segments with accurate SRT strings
-    let rawSegments = parsedData.segments || [];
-    if (!rawSegments || rawSegments.length === 0) {
-      if (sampleMatch) {
-        rawSegments = sampleMatch.segments;
-      } else {
-        // Fallback: split fullTranscript by sentence
-        const sentences = fullTranscript.split(/(?<=[。！？.!?\n])/).map((s) => s.trim()).filter(Boolean);
-        const step = Math.max(2, estimatedDuration / (sentences.length || 1));
-        rawSegments = sentences.map((st, i) => ({
-          start: timeOffset + i * step,
-          end: timeOffset + Math.min((i + 1) * step, estimatedDuration),
-          text: st,
-        }));
+      if (collectedGlobalSegments[i].end <= collectedGlobalSegments[i].start + 0.2) {
+        collectedGlobalSegments[i].end = Number((collectedGlobalSegments[i].start + 0.4).toFixed(2));
       }
     }
 
-    // Normalize entire text to Traditional Chinese if user selected zh-TW
     const processedTranscript = isTradChinese ? s2tw(fullTranscript) : fullTranscript;
 
-    const formattedSegments = rawSegments.map((seg: any, idx: number) => {
-      const start = typeof seg.start === 'number' ? Math.max(timeOffset, seg.start) : timeOffset + idx * 4;
-      const end = typeof seg.end === 'number' ? Math.max(start + 0.5, seg.end) : start + 3.5;
+    const formattedSegments = collectedGlobalSegments.map((seg, idx) => {
+      const start = Number(Math.max(timeOffset, seg.start).toFixed(2));
+      const end = Number(Math.max(start + 0.25, seg.end).toFixed(2));
       const rawText = String(seg.text || '').trim();
       const rawSpeaker = seg.speaker || (sampleMatch ? (idx % 2 === 0 ? '主持人' : '專家來賓') : `發言者 ${(idx % 2) + 1}`);
       return {
@@ -1166,22 +1752,102 @@ Return ONLY JSON: { "segments": [{ "start": number, "end": number, "text": strin
       };
     });
 
-    let finalSummary = parsedData.summary || sampleMatch?.summary || {
-      executiveSummary: processedTranscript.slice(0, 300) + '...',
-      keyPoints: ['語音已精準轉錄並完成時間戳切分', '支援標準 SRT、VTT 與 TXT 格式匯出', '可於右側進行雙語字幕編輯與 AI 重點摘要'],
-      actionItems: ['下載 SRT 或 VTT 字幕檔以套用至影片剪輯專案', '檢視並微調字幕時間戳或雙語對照'],
+    // Step 3: Generate structured summary grounded in the final voice-aligned timestamped segments
+    let parsedSummary: any = null;
+    if (generateSummary && formattedSegments.length > 0) {
+      try {
+        const timestampedScript = formattedSegments
+          .map((s) => `[${formatSecondsToClock(s.start)}] (${Math.round(s.start)}s) ${s.text}`)
+          .join('\n');
+
+        const summaryPrompt = `Based on the following voice-aligned timestamped transcript, generate a comprehensive structured summary in Traditional Chinese (繁體中文 / 臺灣正體，zh-TW).
+Use the EXACT timestamps from the transcript when creating topic chapters.
+${isTradChinese ? '【強制字體規範】：所有內容必須使用標準正體繁體中文，嚴格禁止簡體字。' : ''}${vocabDirective}
+
+Timestamped Transcript:
+"""
+${timestampedScript.slice(0, 32000)}
+"""
+
+Return ONLY valid JSON matching the schema.`;
+
+        const summaryResp = await generateContentWithRetry(
+          ai,
+          {
+            model: models.general,
+            contents: summaryPrompt,
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  executiveSummary: { type: Type.STRING },
+                  keyPoints: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  actionItems: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  chapters: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        title: { type: Type.STRING },
+                        timestamp: { type: Type.NUMBER },
+                        timestampStr: { type: Type.STRING },
+                        description: { type: Type.STRING },
+                      },
+                      required: ['title', 'timestamp', 'timestampStr', 'description'],
+                    },
+                  },
+                  keywords: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  toneAndSentiment: { type: Type.STRING },
+                  targetAudience: { type: Type.STRING },
+                },
+                required: ['executiveSummary', 'keyPoints', 'actionItems', 'chapters', 'keywords'],
+              },
+            },
+          },
+          2,
+          platformConfig.apiKey
+        );
+
+        parsedSummary = JSON.parse(summaryResp.text?.trim() || 'null');
+      } catch {
+        console.info('[Summary] Switched to compact summary fallback');
+      }
+    }
+
+    const firstGlobalStart = formattedSegments.length > 0 ? formattedSegments[0].start : timeOffset;
+
+    let finalSummary = parsedSummary || sampleMatch?.summary || {
+      executiveSummary: processedTranscript ? processedTranscript.slice(0, 300) + '...' : '此音訊片段未偵測到明顯人聲。',
+      keyPoints: ['語音已完成波形對齊轉錄與時間戳切分', '支援標準 SRT、VTT 與 TXT 格式匯出', '可進行 AI 校對修正與多語言雙語字幕翻譯'],
+      actionItems: ['下載 SRT 或 VTT 字幕檔以套用至影片剪輯專案', '檢視並確認專有名詞與摘要內容'],
       chapters: [
         {
           title: '完整語音內容',
-          timestamp: timeOffset,
-          timestampStr: '00:00:00',
+          timestamp: firstGlobalStart,
+          timestampStr: formatSecondsToClock(firstGlobalStart),
           description: '語音錄音與轉錄主要內容',
         },
       ],
-      keywords: ['語音轉錄', 'AI摘要', '字幕生成'],
+      keywords: ['語音轉錄', '波形對齊', '字幕生成'],
       toneAndSentiment: '一般對話與敘述',
       targetAudience: '大眾',
     };
+
+    if (finalSummary && Array.isArray(finalSummary.chapters)) {
+      finalSummary = {
+        ...finalSummary,
+        chapters: finalSummary.chapters.map((ch: any) => {
+          const ts = typeof ch.timestamp === 'number' && Number.isFinite(ch.timestamp) ? Math.max(0, ch.timestamp) : firstGlobalStart;
+          return {
+            ...ch,
+            timestamp: Number(ts.toFixed(2)),
+            timestampStr: formatSecondsToClock(ts),
+          };
+        }),
+      };
+    }
 
     if (isTradChinese) {
       finalSummary = convertSummaryToTrad(finalSummary);
@@ -1191,8 +1857,9 @@ Return ONLY JSON: { "segments": [{ "start": number, "end": number, "text": strin
       fullTranscript: processedTranscript,
       segments: formattedSegments,
       summary: finalSummary,
-      duration: estimatedDuration,
+      duration: effectiveDuration,
       offsetSeconds: timeOffset,
+      vadWindowCount,
     });
   } catch (error: any) {
     console.error('Transcription error:', error);

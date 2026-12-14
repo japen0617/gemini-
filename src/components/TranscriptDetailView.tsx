@@ -48,6 +48,7 @@ import {
   downloadFile,
   downloadAllInZip,
   secondsToDisplayTime,
+  secondsToSrtTime,
 } from '../utils/subtitleUtils';
 
 interface TranscriptDetailViewProps {
@@ -56,6 +57,7 @@ interface TranscriptDetailViewProps {
   apiConfig?: ApiConfig;
   onBack: () => void;
   onUpdateProject: (updated: TranscriptionProject) => void;
+  onRetranscribe?: () => void;
 }
 
 export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
@@ -64,6 +66,7 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
   apiConfig,
   onBack,
   onUpdateProject,
+  onRetranscribe,
 }) => {
   const [activeTab, setActiveTab] = useState<'subtitles' | 'proofread' | 'translation' | 'summary' | 'export' | 'chunks'>('subtitles');
   const [currentTime, setCurrentTime] = useState<number>(0);
@@ -113,6 +116,8 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
   // Editing Segment
   const [editingSegmentId, setEditingSegmentId] = useState<number | null>(null);
   const [editingText, setEditingText] = useState<string>('');
+  const [editingStart, setEditingStart] = useState<string>('');
+  const [editingEnd, setEditingEnd] = useState<string>('');
   const [convertedFeedback, setConvertedFeedback] = useState<boolean>(false);
 
   // Sync proofreading vocabulary when switching projects
@@ -552,12 +557,25 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
     }
   };
 
-  // Save edited segment
+  // Save edited segment (including optional start/end timestamp adjustments)
   const handleSaveSegment = (segId: number) => {
+    const parsedStart = parseFloat(editingStart);
+    const parsedEnd = parseFloat(editingEnd);
+
     const updatedSegments = project.segments.map((seg) => {
       if (seg.id === segId) {
+        const nextStart =
+          Number.isFinite(parsedStart) && parsedStart >= 0 ? Number(parsedStart.toFixed(2)) : seg.start;
+        const nextEnd =
+          Number.isFinite(parsedEnd) && parsedEnd > nextStart + 0.1
+            ? Number(parsedEnd.toFixed(2))
+            : Math.max(Number((nextStart + 0.5).toFixed(2)), seg.end);
         return {
           ...seg,
+          start: nextStart,
+          end: nextEnd,
+          startTimeStr: secondsToSrtTime(nextStart),
+          endTimeStr: secondsToSrtTime(nextEnd),
           text: editingText.trim(),
           speaker: editingSpeaker.trim(),
         };
@@ -614,8 +632,19 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
           </div>
         </div>
 
-        {/* Quick Export All */}
+        {/* Quick Actions: Re-transcribe & Export All */}
         <div className="flex items-center space-x-2 self-end md:self-auto">
+          {audioBlob && onRetranscribe && (
+            <button
+              type="button"
+              onClick={onRetranscribe}
+              title="使用最新波形分段對齊引擎重新辨識此音訊"
+              className="flex items-center space-x-1.5 px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 hover:text-white text-xs font-semibold transition-all"
+            >
+              <RefreshCw className="w-3.5 h-3.5 text-cyan-400" />
+              <span>重新辨識</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => downloadAllInZip(project)}
@@ -754,7 +783,7 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
             </div>
 
             {/* Mode & Copy buttons */}
-            <div className="flex items-center space-x-3 self-end sm:self-auto">
+            <div className="flex flex-wrap items-center justify-end gap-2 self-end sm:self-auto">
               <div className="flex items-center bg-slate-950 p-1 rounded-lg border border-slate-800 text-xs">
                 <button
                   type="button"
@@ -874,9 +903,11 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
                             setEditingSegmentId(seg.id);
                             setEditingText(seg.text);
                             setEditingSpeaker(seg.speaker || '');
+                            setEditingStart(seg.start.toFixed(2));
+                            setEditingEnd(seg.end.toFixed(2));
                           }}
                           className="p-1 hover:text-white text-slate-400"
-                          title="編輯此句字幕"
+                          title="編輯此句字幕與時間戳"
                         >
                           <Edit3 className="w-3.5 h-3.5" />
                         </button>
@@ -906,14 +937,36 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
                           onChange={(e) => setEditingText(e.target.value)}
                           className="w-full bg-slate-900 border border-indigo-500 rounded-lg p-2 text-sm text-white focus:outline-none"
                         />
-                        <div className="flex items-center justify-between">
-                          <input
-                            type="text"
-                            placeholder="說話者標記 (例如: 主講人)"
-                            value={editingSpeaker}
-                            onChange={(e) => setEditingSpeaker(e.target.value)}
-                            className="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-slate-300 w-48"
-                          />
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <input
+                              type="text"
+                              placeholder="說話者標記 (例如: 主講人)"
+                              value={editingSpeaker}
+                              onChange={(e) => setEditingSpeaker(e.target.value)}
+                              className="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-slate-300 w-36"
+                            />
+                            <div className="flex items-center space-x-1 text-xs text-slate-400">
+                              <span>開始(秒)</span>
+                              <input
+                                type="number"
+                                step="0.1"
+                                min="0"
+                                value={editingStart}
+                                onChange={(e) => setEditingStart(e.target.value)}
+                                className="w-20 bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs font-mono text-cyan-300"
+                              />
+                              <span>→ 結束(秒)</span>
+                              <input
+                                type="number"
+                                step="0.1"
+                                min="0"
+                                value={editingEnd}
+                                onChange={(e) => setEditingEnd(e.target.value)}
+                                className="w-20 bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs font-mono text-cyan-300"
+                              />
+                            </div>
+                          </div>
                           <div className="flex space-x-2">
                             <button
                               type="button"

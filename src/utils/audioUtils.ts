@@ -463,13 +463,9 @@ export async function optimizeAudioFile(
   file: File | Blob
 ): Promise<{ blob: Blob; base64?: string; mimeType: string; duration?: number }> {
   const isVideo = isVideoFile(file);
-  const isUncompressedWav = file.type === 'audio/wav' || file.type === 'audio/x-wav';
 
-  // Keep already-compressed audio files <= 14 MB as-is (do NOT inflate MP3/M4A into larger WAV!)
-  if (!isVideo && !isUncompressedWav && file.size <= 14 * 1024 * 1024 && file.type) {
-    return { blob: file, mimeType: file.type || 'audio/mp3' };
-  }
-
+  // Decode into adaptive-rate mono PCM16 WAV (16kHz/12kHz/8kHz, strictly <= 14.4 MB)
+  // so the server can run sample-accurate Waveform VAD & short-window alignment on all inputs.
   try {
     const arrayBuffer = await file.arrayBuffer();
     const AudioContextClass = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
@@ -547,8 +543,65 @@ export interface AudioChunkSlice {
 }
 
 /**
- * Split a long audio file into safe mono WAV chunks (auto-adapting sample rate 16kHz/12kHz/8kHz
- * so every chunk up to 15 minutes stays strictly <= 14.4 MB raw binary).
+ * Find the quietest natural silence valley within +/- searchRadiusSec around targetSec
+ * so chunk boundaries never slice through the middle of a spoken word.
+ */
+function findSilenceCutPoint(
+  audioBuffer: AudioBuffer,
+  targetSec: number,
+  minSec: number,
+  maxSec: number,
+  searchRadiusSec = 10
+): number {
+  const sampleRate = audioBuffer.sampleRate;
+  const channelData = audioBuffer.getChannelData(0);
+  const searchStart = Math.max(minSec, targetSec - searchRadiusSec);
+  const searchEnd = Math.min(maxSec, targetSec + searchRadiusSec);
+  if (searchEnd - searchStart < 0.5) return targetSec;
+
+  const winSec = 0.05; // 50ms RMS windows
+  const stepSamples = Math.max(1, Math.floor(sampleRate * winSec));
+  const startSample = Math.floor(searchStart * sampleRate);
+  const endSample = Math.min(channelData.length, Math.floor(searchEnd * sampleRate));
+  const numWins = Math.floor((endSample - startSample) / stepSamples);
+  if (numWins < 5) return targetSec;
+
+  const rms = new Float32Array(numWins);
+  const stride = sampleRate >= 32000 ? 4 : 2;
+  for (let w = 0; w < numWins; w++) {
+    const s0 = startSample + w * stepSamples;
+    const s1 = Math.min(endSample, s0 + stepSamples);
+    let sumSq = 0;
+    let count = 0;
+    for (let i = s0; i < s1; i += stride) {
+      const v = channelData[i];
+      sumSq += v * v;
+      count++;
+    }
+    rms[w] = count > 0 ? Math.sqrt(sumSq / count) : 0;
+  }
+
+  // Evaluate 250ms (5-window) moving average to pick a real pause rather than a single zero-crossing
+  let bestScore = Infinity;
+  let bestTime = targetSec;
+  for (let w = 2; w < numWins - 2; w++) {
+    const avgRms = (rms[w - 2] + rms[w - 1] + rms[w] + rms[w + 1] + rms[w + 2]) / 5;
+    const t = searchStart + (w + 0.5) * winSec;
+    // Slight distance tie-breaker so among equally silent frames we stay near targetSec
+    const distPenalty = Math.abs(t - targetSec) * 0.0005;
+    const score = avgRms + distPenalty;
+    if (score < bestScore) {
+      bestScore = score;
+      bestTime = t;
+    }
+  }
+
+  return Number(bestTime.toFixed(2));
+}
+
+/**
+ * Split a long audio file into silence-aligned mono WAV chunks (auto-adapting sample rate
+ * 16kHz/12kHz/8kHz so every chunk up to 15 minutes stays strictly <= 14.4 MB raw binary).
  */
 export async function sliceAudioFile(
   file: File | Blob,
@@ -562,13 +615,30 @@ export async function sliceAudioFile(
   const decoded = await audioCtx.decodeAudioData(arrayBuffer);
   const totalDuration = decoded.duration;
   const safeChunkSec = Math.max(30, Math.min(900, chunkDurationSec));
-  const totalChunks = Math.max(1, Math.ceil(totalDuration / safeChunkSec));
 
+  // Build silence-aligned boundary timestamps so words are never cut in half
+  const boundaries: number[] = [0];
+  let cursor = 0;
+  while (cursor + safeChunkSec < totalDuration - 8) {
+    const idealCut = cursor + safeChunkSec;
+    const cutPoint = findSilenceCutPoint(
+      decoded,
+      idealCut,
+      cursor + Math.min(20, safeChunkSec * 0.5),
+      Math.min(totalDuration - 5, idealCut + 10),
+      Math.min(10, safeChunkSec * 0.15)
+    );
+    boundaries.push(cutPoint);
+    cursor = cutPoint;
+  }
+  boundaries.push(totalDuration);
+
+  const totalChunks = boundaries.length - 1;
   const slices: AudioChunkSlice[] = [];
 
   for (let i = 0; i < totalChunks; i++) {
-    const startSec = i * safeChunkSec;
-    const endSec = Math.min((i + 1) * safeChunkSec, totalDuration);
+    const startSec = boundaries[i];
+    const endSec = boundaries[i + 1];
     const sliceDuration = endSec - startSec;
     const targetSampleRate = getSafeWavSampleRate(sliceDuration);
     const chunkWavBlob = await audioBufferTo16kMonoWavBlob(decoded, startSec, endSec, targetSampleRate);
@@ -590,3 +660,4 @@ export async function sliceAudioFile(
   await audioCtx.close().catch(() => {});
   return slices;
 }
+
