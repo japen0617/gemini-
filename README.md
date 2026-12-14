@@ -95,7 +95,28 @@ npm run build  # Vite 前端 + esbuild 後端
 npm start      # 以 NODE_ENV=production 的方式啟動 dist/server.cjs
 ```
 
-正式環境請設定 `NODE_ENV=production`，並在啟動前完成 `npm run build`。伺服器固定監聽 `0.0.0.0:3000`。
+正式環境請設定 `NODE_ENV=production`，並在啟動前完成 `npm run build`。伺服器監聽 `0.0.0.0:3000`。
+
+## 部署至 Google Cloud Run
+
+本專案可部署至 Cloud Run。部署前請先安裝並設定 Google Cloud CLI、選定 GCP 專案、啟用 Cloud Run 與 Cloud Build API，並在 Secret Manager 建立名為 `gemini-api-key` 的 Secret。請將該 Secret 的讀取權限（`roles/secretmanager.secretAccessor`）授予 Cloud Run 執行身分，勿將 API Key 寫入映像檔、原始碼或公開指令。
+
+```bash
+gcloud run deploy audioscribe \
+  --source . \
+  --region asia-east1 \
+  --port 3000 \
+  --no-allow-unauthenticated \
+  --set-secrets=GEMINI_API_KEY=gemini-api-key:latest
+```
+
+此部署設定只允許具 Cloud Run Invoker 權限的身分存取服務。Cloud Run 代理可用於本機瀏覽器測試：
+
+```bash
+gcloud run services proxy audioscribe --region asia-east1
+```
+
+代理啟動後，開啟 <http://localhost:8080>。目前應用程式沒有內建登入與使用者隔離；若要提供一般使用者直接存取，請先實作應用程式層的登入與授權，並處理下方列出的安全風險，不要改成允許未驗證的公開存取。
 
 ## 使用方式
 
@@ -126,7 +147,9 @@ npm start      # 以 NODE_ENV=production 的方式啟動 dist/server.cjs
 - `.env` 不應提交至版本庫；請使用 `.env.example` 作為範本。
 - 預設環境變數金鑰只在伺服器端讀取；使用者在設定視窗輸入的各平台自訂金鑰會儲存在瀏覽器 localStorage，請只在受信任的裝置使用。
 - 音訊、逐字稿、詞庫與請求會送往所選 Google AI Studio 或 Vertex AI / Agent Platform 端點；請確認符合你的資料保護要求。
-- 此專案沒有內建登入、使用者隔離或伺服器端資料庫；公開部署前請加上身份驗證、HTTPS、CORS 控管與速率限制。
+- 此專案沒有內建登入、使用者隔離或伺服器端資料庫；不要將服務公開給未驗證的使用者。
+- **自訂端點風險**：API 請求可透過 `x-custom-endpoint` 指定 Agent Platform 端點；若請求未提供自己的 API Key，伺服器可能改用 `GEMINI_API_KEY` 環境變數。不要讓不受信任的使用者呼叫配置了伺服器端金鑰的服務；公開服務前，應限制端點為管理者設定的可信任清單，且不可將伺服器金鑰轉送至請求者指定的主機。
+- 對外提供服務前，還需設置身份驗證、HTTPS、適當的來源存取控制與速率限制。
 
 ## 儲存與清除
 
@@ -158,4 +181,4 @@ npm start      # 以 NODE_ENV=production 的方式啟動 dist/server.cjs
 
 ## 授權
 
-本儲存庫目前未提供明確的 LICENSE 檔案。若要對外發布或重新使用，請先向儲存庫擁有者確認授權條款。
+本儲存庫目前未提供明確的 LICENSE 檔案，因此目前沒有明確授權他人使用、修改或散布本專案。若希望採寬鬆的開源授權，建議優先考慮 **MIT License**（簡單且廣泛採用）；若也希望明確授予專利使用權，可考慮 **Apache License 2.0**。選定前請確認專案內程式碼、依賴與素材的權利狀態，並在加入對應的 `LICENSE` 檔案後再宣告授權。
