@@ -79,6 +79,13 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
   // Translation State
   const [selectedLangCode, setSelectedLangCode] = useState<string>('en');
   const [isTranslating, setIsTranslating] = useState<boolean>(false);
+  const [translationStage, setTranslationStage] = useState<string>('');
+  const [translationProgress, setTranslationProgress] = useState<{
+    completedBatches: number;
+    totalBatches: number;
+    completedSegments: number;
+    totalSegments: number;
+  } | null>(null);
   const [translationDisplayMode, setTranslationDisplayMode] = useState<'bilingual' | 'translatedOnly'>('bilingual');
   const [translationError, setTranslationError] = useState<string | null>(null);
 
@@ -101,6 +108,7 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
   const [proofreadSuccessBanner, setProofreadSuccessBanner] = useState<string | null>(null);
   const [autoSyncSummaryAfterProofread, setAutoSyncSummaryAfterProofread] = useState<boolean>(true);
   const [isSyncingSummary, setIsSyncingSummary] = useState<boolean>(false);
+  const [summarySyncStage, setSummarySyncStage] = useState<string>('');
   const [summarySyncError, setSummarySyncError] = useState<string | null>(null);
   const [summarySyncNotice, setSummarySyncNotice] = useState<string | null>(null);
   const [proofreadPreview, setProofreadPreview] = useState<{
@@ -340,9 +348,10 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
     }
   };
 
-  // Regenerate & sync AI Summary from the latest segments & custom vocabulary
+  // Regenerate & sync AI Summary from the latest segments & custom vocabulary via async job queue
   const handleRegenerateSummary = async (targetProject: TranscriptionProject = project) => {
     setIsSyncingSummary(true);
+    setSummarySyncStage('正在提交 AI 深度摘要分析任務...');
     setSummarySyncError(null);
     setSummarySyncNotice(null);
 
@@ -350,33 +359,124 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
       const latestTranscript =
         targetProject.segments.map((s) => s.text).join('\n') || targetProject.fullTranscript;
 
-      const response = await fetch('/api/summarize', {
-        method: 'POST',
-        headers: buildApiHeaders(),
-        body: JSON.stringify({
-          transcript: latestTranscript,
-          segments: targetProject.segments,
-          customVocabulary: targetProject.customVocabulary || [],
-          language: targetProject.sourceLanguage || 'zh-TW',
-        }),
+      const payloadBody = JSON.stringify({
+        transcript: latestTranscript,
+        segments: targetProject.segments,
+        customVocabulary: targetProject.customVocabulary || [],
+        language: 'zh-TW',
       });
 
-      const text = await response.text();
+      const runSyncFallback = async () => {
+        setSummarySyncStage('正在生成 AI 深度內容摘要與章節...');
+        const response = await fetch('/api/summarize', {
+          method: 'POST',
+          headers: buildApiHeaders(),
+          body: payloadBody,
+        });
+        const text = await response.text();
+        let parsed: any = null;
+        try {
+          parsed = JSON.parse(text);
+        } catch {
+          // ignore
+        }
+        if (!response.ok || !parsed || !parsed.summary) {
+          const isHtml = text.trimStart().startsWith('<');
+          throw new Error(
+            parsed?.error ||
+              parsed?.message ||
+              (isHtml ? `伺服器回應異常 (HTTP ${response.status})` : text.slice(0, 200)) ||
+              '同步更新 AI 內容摘要失敗'
+          );
+        }
+        return parsed;
+      };
+
       let result: any = null;
-      try {
-        result = JSON.parse(text);
-      } catch {
-        // Not valid JSON
+
+      const submitRes = await fetch('/api/summarize-job', {
+        method: 'POST',
+        headers: buildApiHeaders(),
+        body: payloadBody,
+      });
+
+      if (submitRes.status === 404) {
+        result = await runSyncFallback();
+      } else {
+        const submitText = await submitRes.text();
+        let submitJson: any = null;
+        try {
+          submitJson = JSON.parse(submitText);
+        } catch {
+          // ignore
+        }
+
+        if (!submitRes.ok || !submitJson?.jobId) {
+          const isHtml = submitText.trimStart().startsWith('<');
+          throw new Error(
+            submitJson?.error ||
+              submitJson?.message ||
+              (isHtml ? `伺服器回應異常 (HTTP ${submitRes.status})` : submitText.slice(0, 200)) ||
+              '提交 AI 摘要任務失敗'
+          );
+        }
+
+        if (submitJson.stage) {
+          setSummarySyncStage(submitJson.stage);
+        }
+
+        const startMs = Date.now();
+        let consecutiveErrors = 0;
+        while (Date.now() - startMs < 240_000) {
+          await new Promise((r) => setTimeout(r, 1500));
+          try {
+            const pollRes = await fetch(`/api/summarize-job/${encodeURIComponent(submitJson.jobId)}`, {
+              method: 'GET',
+              cache: 'no-store',
+            });
+
+            if (pollRes.status === 404) {
+              result = await runSyncFallback();
+              break;
+            }
+
+            if (pollRes.status === 502 || pollRes.status === 503 || pollRes.status === 504 || pollRes.status === 429) {
+              consecutiveErrors++;
+              if (consecutiveErrors <= 6) continue;
+              throw new Error(`輪詢摘要狀態暫時忙碌 (HTTP ${pollRes.status})`);
+            }
+
+            const pollData = await pollRes.json();
+            consecutiveErrors = 0;
+
+            if (pollData?.status === 'processing') {
+              const secHint = pollData.elapsedSec > 0 ? ` (${pollData.elapsedSec}s)` : '';
+              setSummarySyncStage(`${pollData.stage || 'AI 正在生成內容摘要...'}${secHint}`);
+              continue;
+            }
+
+            if (pollData?.status === 'completed' && pollData.result?.summary) {
+              result = pollData.result;
+              break;
+            }
+
+            if (pollData?.status === 'failed') {
+              throw new Error(pollData.error || '同步更新 AI 內容摘要失敗');
+            }
+          } catch (pollErr: any) {
+            if (pollErr?.message && !pollErr.message.includes('Failed to fetch')) {
+              throw pollErr;
+            }
+            consecutiveErrors++;
+            if (consecutiveErrors > 6) {
+              throw new Error('查詢摘要進度時網路中斷，請稍後再試。');
+            }
+          }
+        }
       }
 
-      if (!response.ok || !result || !result.summary) {
-        const isHtml = text.trimStart().startsWith('<');
-        const errMsg =
-          result?.error ||
-          result?.message ||
-          (isHtml ? `伺服器回應異常 (HTTP ${response.status})` : text.slice(0, 200)) ||
-          '同步更新 AI 內容摘要失敗';
-        throw new Error(errMsg);
+      if (!result || !result.summary) {
+        throw new Error('同步更新 AI 內容摘要逾時，請稍後重試。');
       }
 
       const syncedProject: TranscriptionProject = {
@@ -393,7 +493,7 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
 
       onUpdateProject(syncedProject);
       const modelLabel = result.modelUsed ? `（模型：${result.modelUsed}）` : '';
-      setSummarySyncNotice(`已依據最新修正後的字幕同步更新 AI 內容摘要、要點與章節${modelLabel}。`);
+      setSummarySyncNotice(`已依據最新字幕同步更新 AI 內容摘要、要點與章節${modelLabel}。`);
       return { ok: true as const, modelUsed: result.modelUsed as string | undefined };
     } catch (err: any) {
       console.error('Summary sync error:', err);
@@ -402,6 +502,7 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
       return { ok: false as const, error: msg };
     } finally {
       setIsSyncingSummary(false);
+      setSummarySyncStage('');
     }
   };
 
@@ -505,36 +606,143 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
     setProofreadSuccessBanner('已還原至 AI 校對前的原始字幕與內容摘要版本。');
   };
 
-  // Trigger Translation
+  // Trigger Batched Async Translation
   const handleTranslate = async (langCode: string) => {
     const langObj = SUPPORTED_LANGUAGES.find((l) => l.code === langCode);
     const langName = langObj ? langObj.name : langCode;
 
     setIsTranslating(true);
     setTranslationError(null);
-    try {
+    setTranslationStage(`正在提交 ${langName} 分批翻譯任務（共 ${project.segments.length} 句）...`);
+    setTranslationProgress({
+      completedBatches: 0,
+      totalBatches: Math.max(1, Math.ceil(project.segments.length / 90)),
+      completedSegments: 0,
+      totalSegments: project.segments.length,
+    });
+
+    const payloadBody = JSON.stringify({
+      segments: project.segments,
+      targetLanguage: langCode,
+      targetLanguageName: langName,
+      fileName: project.fileName,
+      customVocabulary: project.customVocabulary || [],
+    });
+
+    const runSyncFallback = async () => {
+      setTranslationStage(`正在翻譯 ${langName} 字幕（共 ${project.segments.length} 句）...`);
       const response = await fetch('/api/translate-subtitles', {
         method: 'POST',
         headers: buildApiHeaders(),
-        body: JSON.stringify({
-          segments: project.segments,
-          targetLanguage: langCode,
-          targetLanguageName: langName,
-          fileName: project.fileName,
-        }),
+        body: payloadBody,
+      });
+      const text = await response.text();
+      let parsed: any = null;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        // ignore
+      }
+      if (!response.ok || !parsed || !Array.isArray(parsed.segments)) {
+        const errorMsg =
+          parsed?.error ||
+          parsed?.message ||
+          (text.trimStart().startsWith('<') ? `伺服器回應錯誤 (${response.status})` : text.slice(0, 200)) ||
+          '字幕翻譯失敗';
+        throw new Error(errorMsg);
+      }
+      return parsed;
+    };
+
+    try {
+      let result: any = null;
+      const submitRes = await fetch('/api/translate-job', {
+        method: 'POST',
+        headers: buildApiHeaders(),
+        body: payloadBody,
       });
 
-      const text = await response.text();
-      let result: any = null;
-      try {
-        result = JSON.parse(text);
-      } catch {
-        // Not valid JSON
+      if (submitRes.status === 404) {
+        result = await runSyncFallback();
+      } else {
+        const submitText = await submitRes.text();
+        let submitJson: any = null;
+        try {
+          submitJson = JSON.parse(submitText);
+        } catch {
+          // ignore
+        }
+
+        if (!submitRes.ok || !submitJson?.jobId) {
+          const errMsg =
+            submitJson?.error ||
+            submitJson?.message ||
+            (submitText.trimStart().startsWith('<') ? `伺服器回應錯誤 (${submitRes.status})` : submitText.slice(0, 200)) ||
+            '提交字幕翻譯任務失敗';
+          throw new Error(errMsg);
+        }
+
+        if (submitJson.stage) setTranslationStage(submitJson.stage);
+        if (submitJson.progress) setTranslationProgress(submitJson.progress);
+
+        const startMs = Date.now();
+        const maxWaitMs = 600_000; // 10 minutes ceiling for very long 1hr+ videos
+        let consecutiveErrors = 0;
+
+        while (Date.now() - startMs < maxWaitMs) {
+          await new Promise((r) => setTimeout(r, 1500));
+          try {
+            const pollRes = await fetch(`/api/translate-job/${encodeURIComponent(submitJson.jobId)}`, {
+              method: 'GET',
+              cache: 'no-store',
+            });
+
+            if (pollRes.status === 404) {
+              result = await runSyncFallback();
+              break;
+            }
+
+            if (pollRes.status === 502 || pollRes.status === 503 || pollRes.status === 504 || pollRes.status === 429) {
+              consecutiveErrors++;
+              if (consecutiveErrors <= 6) continue;
+              throw new Error(`查詢翻譯進度暫時忙碌 (HTTP ${pollRes.status})`);
+            }
+
+            const pollData = await pollRes.json();
+            consecutiveErrors = 0;
+
+            if (pollData?.progress) {
+              setTranslationProgress(pollData.progress);
+            }
+
+            if (pollData?.status === 'processing') {
+              const secHint = pollData.elapsedSec > 0 ? ` (${pollData.elapsedSec}s)` : '';
+              setTranslationStage(`${pollData.stage || '正在分批翻譯字幕...'}${secHint}`);
+              continue;
+            }
+
+            if (pollData?.status === 'completed' && pollData.result?.segments) {
+              result = pollData.result;
+              break;
+            }
+
+            if (pollData?.status === 'failed') {
+              throw new Error(pollData.error || '字幕翻譯失敗');
+            }
+          } catch (pollErr: any) {
+            if (pollErr?.message && !pollErr.message.includes('Failed to fetch')) {
+              throw pollErr;
+            }
+            consecutiveErrors++;
+            if (consecutiveErrors > 6) {
+              throw new Error('查詢翻譯進度時網路中斷，請稍後再試。');
+            }
+          }
+        }
       }
 
-      if (!response.ok || !result) {
-        const errorMsg = result?.error || result?.message || (text.startsWith('<') ? `伺服器回應錯誤 (${response.status})` : text) || '字幕翻譯失敗';
-        throw new Error(errorMsg);
+      if (!result || !Array.isArray(result.segments)) {
+        throw new Error('字幕翻譯逾時或未回傳有效譯文，請重試。');
       }
 
       const updatedTranslations = {
@@ -554,6 +762,8 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
       setTranslationError(err.message || '字幕翻譯失敗，請確認 API 連線。');
     } finally {
       setIsTranslating(false);
+      setTranslationStage('');
+      setTranslationProgress(null);
     }
   };
 
@@ -1393,14 +1603,18 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
                 onClick={() => handleTranslate(selectedLangCode)}
                 className={`flex items-center space-x-2 px-4 py-2 rounded-xl text-xs font-semibold shadow-md transition-all ${
                   isTranslating
-                    ? 'bg-slate-800 text-slate-500 cursor-not-allowed'
+                    ? 'bg-slate-800 text-slate-400 cursor-not-allowed'
                     : 'bg-indigo-600 hover:bg-indigo-500 text-white shadow-indigo-600/20'
                 }`}
               >
-                <Sparkles className="w-4 h-4" />
+                {isTranslating ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Sparkles className="w-4 h-4" />
+                )}
                 <span>
                   {isTranslating
-                    ? 'AI 翻譯處理中...'
+                    ? '分批翻譯進行中...'
                     : currentTranslation
                     ? '重新進行翻譯'
                     : '一鍵 AI 翻譯此語言'}
@@ -1408,6 +1622,47 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
               </button>
             </div>
           </div>
+
+          {/* Live Batched Translation Progress */}
+          {isTranslating && (
+            <div className="p-4 rounded-xl bg-indigo-950/40 border border-indigo-500/30 space-y-2.5">
+              <div className="flex items-center justify-between text-xs">
+                <div className="flex items-center space-x-2 text-indigo-200 font-medium">
+                  <Loader2 className="w-4 h-4 animate-spin text-indigo-400 shrink-0" />
+                  <span>{translationStage || '正在分批翻譯字幕...'}</span>
+                </div>
+                {translationProgress && translationProgress.totalSegments > 0 && (
+                  <span className="font-mono text-indigo-300 shrink-0 ml-2">
+                    {Math.min(
+                      100,
+                      Math.round((translationProgress.completedSegments / translationProgress.totalSegments) * 100)
+                    )}
+                    % ({translationProgress.completedBatches}/{translationProgress.totalBatches} 批)
+                  </span>
+                )}
+              </div>
+              <div className="w-full h-2 rounded-full bg-slate-900 overflow-hidden">
+                <div
+                  className="h-full bg-gradient-to-r from-indigo-500 to-cyan-400 transition-all duration-500"
+                  style={{
+                    width: `${
+                      translationProgress && translationProgress.totalSegments > 0
+                        ? Math.max(
+                            5,
+                            Math.min(
+                              100,
+                              Math.round(
+                                (translationProgress.completedSegments / translationProgress.totalSegments) * 100
+                              )
+                            )
+                          )
+                        : 10
+                    }%`,
+                  }}
+                />
+              </div>
+            </div>
+          )}
 
           {/* Translation View */}
           {currentTranslation ? (
@@ -1590,7 +1845,7 @@ export const TranscriptDetailView: React.FC<TranscriptDetailViewProps> = ({
               {isSyncingSummary ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>正在同步更新內容摘要...</span>
+                  <span>{summarySyncStage || '正在同步更新內容摘要...'}</span>
                 </>
               ) : (
                 <>

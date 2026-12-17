@@ -79,6 +79,7 @@ export interface TranscriptionProject {
   chunkDurationMinutes?: number;
   chunksMeta?: AudioChunkMeta[];
   sourceLanguage?: string;
+  transcriptionEngine?: string;
   customVocabulary?: string[];
   proofreadRecord?: ProofreadRecord;
   fullTranscript: string;

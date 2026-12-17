@@ -201,7 +201,205 @@ export default function App() {
     }
   };
 
-  // Helper to upload raw binary audio Blob directly (avoids +33% Base64 JSON bloat and 413 errors)
+  // Helper to run AI Summary via async job queue (prevents 502/504 timeouts during upstream model cascade)
+  const safeApiPostSummary = async (
+    body: any,
+    onStageUpdate?: (stage: string, elapsedSec?: number) => void
+  ): Promise<{ ok: boolean; data?: any; error?: string; isAuthError?: boolean; status?: number }> => {
+    try {
+      const submitRes = await fetch('/api/summarize-job', {
+        method: 'POST',
+        headers: getRequestHeaders(),
+        body: JSON.stringify(body),
+      });
+
+      if (submitRes.status === 404) {
+        return await safeApiPost('/api/summarize', body);
+      }
+
+      const submitParsed = await parseApiResponse(submitRes);
+      if (!submitParsed.ok) {
+        return submitParsed;
+      }
+
+      const jobId: string | undefined = submitParsed.data?.jobId;
+      if (!jobId) {
+        return submitParsed;
+      }
+
+      if (submitParsed.data?.stage) {
+        onStageUpdate?.(submitParsed.data.stage, 0);
+      }
+
+      const startMs = Date.now();
+      const maxWaitMs = 240_000;
+      let consecutiveErrors = 0;
+
+      while (Date.now() - startMs < maxWaitMs) {
+        await new Promise((r) => setTimeout(r, 1500));
+        try {
+          const pollRes = await fetch(`/api/summarize-job/${encodeURIComponent(jobId)}`, {
+            method: 'GET',
+            cache: 'no-store',
+          });
+
+          if (pollRes.status === 404) {
+            return await safeApiPost('/api/summarize', body);
+          }
+
+          if (pollRes.status === 502 || pollRes.status === 503 || pollRes.status === 504 || pollRes.status === 429) {
+            consecutiveErrors++;
+            if (consecutiveErrors <= 6) {
+              await new Promise((r) => setTimeout(r, Math.min(4000, consecutiveErrors * 1000)));
+              continue;
+            }
+            return { ok: false, status: pollRes.status, error: `查詢摘要進度暫時忙碌 (${pollRes.status})` };
+          }
+
+          const pollParsed = await parseApiResponse(pollRes);
+          if (!pollParsed.ok) {
+            consecutiveErrors++;
+            if (consecutiveErrors <= 4 && !pollParsed.isAuthError) continue;
+            return pollParsed;
+          }
+
+          consecutiveErrors = 0;
+          const pollData = pollParsed.data;
+          if (pollData?.status === 'processing') {
+            if (pollData.stage) onStageUpdate?.(pollData.stage, pollData.elapsedSec);
+            continue;
+          }
+          if (pollData?.status === 'completed') {
+            return { ok: true, data: pollData.result, status: 200 };
+          }
+          if (pollData?.status === 'failed') {
+            return {
+              ok: false,
+              error: pollData.error || 'AI 摘要生成失敗',
+              isAuthError: Boolean(pollData.isAuthError),
+              status: pollData.httpStatus || 500,
+            };
+          }
+        } catch (pollErr: any) {
+          consecutiveErrors++;
+          if (consecutiveErrors <= 6) {
+            await new Promise((r) => setTimeout(r, Math.min(4000, consecutiveErrors * 1000)));
+            continue;
+          }
+          return { ok: false, error: pollErr?.message || '查詢摘要進度時網路中斷' };
+        }
+      }
+
+      return { ok: false, status: 504, error: '摘要生成等待逾時，請稍後點擊「依最新字幕重新同步摘要」' };
+    } catch (err: any) {
+      return {
+        ok: false,
+        error: err.message || '無法連線至後端伺服器，請稍後再試。',
+        isAuthError: false,
+      };
+    }
+  };
+
+  // Helper to run Batched Subtitle Translation via async job queue
+  const safeApiPostTranslation = async (
+    body: any,
+    onStageUpdate?: (stage: string, elapsedSec?: number) => void
+  ): Promise<{ ok: boolean; data?: any; error?: string; isAuthError?: boolean; status?: number }> => {
+    try {
+      const submitRes = await fetch('/api/translate-job', {
+        method: 'POST',
+        headers: getRequestHeaders(),
+        body: JSON.stringify(body),
+      });
+
+      if (submitRes.status === 404) {
+        return await safeApiPost('/api/translate-subtitles', body);
+      }
+
+      const submitParsed = await parseApiResponse(submitRes);
+      if (!submitParsed.ok) {
+        return submitParsed;
+      }
+
+      const jobId: string | undefined = submitParsed.data?.jobId;
+      if (!jobId) {
+        return submitParsed;
+      }
+
+      if (submitParsed.data?.stage) {
+        onStageUpdate?.(submitParsed.data.stage, 0);
+      }
+
+      const startMs = Date.now();
+      const maxWaitMs = 600_000;
+      let consecutiveErrors = 0;
+
+      while (Date.now() - startMs < maxWaitMs) {
+        await new Promise((r) => setTimeout(r, 1500));
+        try {
+          const pollRes = await fetch(`/api/translate-job/${encodeURIComponent(jobId)}`, {
+            method: 'GET',
+            cache: 'no-store',
+          });
+
+          if (pollRes.status === 404) {
+            return await safeApiPost('/api/translate-subtitles', body);
+          }
+
+          if (pollRes.status === 502 || pollRes.status === 503 || pollRes.status === 504 || pollRes.status === 429) {
+            consecutiveErrors++;
+            if (consecutiveErrors <= 6) {
+              await new Promise((r) => setTimeout(r, Math.min(4000, consecutiveErrors * 1000)));
+              continue;
+            }
+            return { ok: false, status: pollRes.status, error: `查詢翻譯進度暫時忙碌 (${pollRes.status})` };
+          }
+
+          const pollParsed = await parseApiResponse(pollRes);
+          if (!pollParsed.ok) {
+            consecutiveErrors++;
+            if (consecutiveErrors <= 4 && !pollParsed.isAuthError) continue;
+            return pollParsed;
+          }
+
+          consecutiveErrors = 0;
+          const pollData = pollParsed.data;
+          if (pollData?.status === 'processing') {
+            if (pollData.stage) onStageUpdate?.(pollData.stage, pollData.elapsedSec);
+            continue;
+          }
+          if (pollData?.status === 'completed') {
+            return { ok: true, data: pollData.result, status: 200 };
+          }
+          if (pollData?.status === 'failed') {
+            return {
+              ok: false,
+              error: pollData.error || '字幕翻譯失敗',
+              isAuthError: Boolean(pollData.isAuthError),
+              status: pollData.httpStatus || 500,
+            };
+          }
+        } catch (pollErr: any) {
+          consecutiveErrors++;
+          if (consecutiveErrors <= 6) {
+            await new Promise((r) => setTimeout(r, Math.min(4000, consecutiveErrors * 1000)));
+            continue;
+          }
+          return { ok: false, error: pollErr?.message || '查詢翻譯進度時網路中斷' };
+        }
+      }
+
+      return { ok: false, status: 504, error: '字幕翻譯等待逾時，請稍後於翻譯分頁重試。' };
+    } catch (err: any) {
+      return {
+        ok: false,
+        error: err.message || '無法連線至後端伺服器，請稍後再試。',
+        isAuthError: false,
+      };
+    }
+  };
+
+  // Helper to upload raw binary audio Blob via async job queue (eliminates Cloud Run / proxy 502/504 timeouts)
   const safeApiPostAudio = async (
     audioBlob: Blob,
     params: {
@@ -212,29 +410,156 @@ export default function App() {
       generateSummary?: boolean;
       fileName?: string;
       customVocabulary?: string[];
-    }
+    },
+    onStageUpdate?: (stage: string, elapsedSec?: number) => void
   ): Promise<{ ok: boolean; data?: any; error?: string; isAuthError?: boolean; status?: number }> => {
-    try {
-      const qs = new URLSearchParams();
-      if (params.mimeType) qs.set('mimeType', params.mimeType);
-      if (params.languageHint) qs.set('languageHint', params.languageHint);
-      if (typeof params.offsetSeconds === 'number') qs.set('offsetSeconds', String(params.offsetSeconds));
-      if (typeof params.audioDuration === 'number') qs.set('audioDuration', String(params.audioDuration));
-      if (typeof params.generateSummary === 'boolean') qs.set('generateSummary', String(params.generateSummary));
-      if (params.fileName) qs.set('fileName', params.fileName);
+    const qs = new URLSearchParams();
+    if (params.mimeType) qs.set('mimeType', params.mimeType);
+    if (params.languageHint) qs.set('languageHint', params.languageHint);
+    if (typeof params.offsetSeconds === 'number') qs.set('offsetSeconds', String(params.offsetSeconds));
+    if (typeof params.audioDuration === 'number') qs.set('audioDuration', String(params.audioDuration));
+    if (typeof params.generateSummary === 'boolean') qs.set('generateSummary', String(params.generateSummary));
+    if (params.fileName) qs.set('fileName', params.fileName);
 
+    const buildUploadHeaders = () => {
       const headers = getRequestHeaders();
       headers['Content-Type'] = 'application/octet-stream';
       if (params.customVocabulary && params.customVocabulary.length > 0) {
         headers['x-custom-vocabulary'] = encodeURIComponent(params.customVocabulary.join('\n'));
       }
+      return headers;
+    };
 
-      const res = await fetch(`/api/transcribe?${qs.toString()}`, {
+    const runSyncFallback = async () => {
+      try {
+        onStageUpdate?.('正在進行語音辨識與逐字時間軸對齊...');
+        const syncRes = await fetch(`/api/transcribe?${qs.toString()}`, {
+          method: 'POST',
+          headers: buildUploadHeaders(),
+          body: audioBlob,
+        });
+        return await parseApiResponse(syncRes);
+      } catch (err: any) {
+        return {
+          ok: false,
+          error: err.message || '音訊上傳失敗或網路中斷，請稍後再試。',
+          isAuthError: false,
+        };
+      }
+    };
+
+    try {
+      const submitRes = await fetch(`/api/transcribe-job?${qs.toString()}`, {
         method: 'POST',
-        headers,
+        headers: buildUploadHeaders(),
         body: audioBlob,
       });
-      return await parseApiResponse(res);
+
+      if (submitRes.status === 404) {
+        return await runSyncFallback();
+      }
+
+      const submitParsed = await parseApiResponse(submitRes);
+      if (!submitParsed.ok) {
+        return submitParsed;
+      }
+
+      const jobId: string | undefined = submitParsed.data?.jobId;
+      if (!jobId) {
+        return submitParsed;
+      }
+
+      if (submitParsed.data?.stage) {
+        onStageUpdate?.(submitParsed.data.stage, 0);
+      }
+
+      const pollStartMs = Date.now();
+      const maxPollWaitMs = 360_000; // 6 minutes safety ceiling per chunk
+      let consecutivePollErrors = 0;
+
+      while (Date.now() - pollStartMs < maxPollWaitMs) {
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+
+        try {
+          const pollRes = await fetch(`/api/transcribe-job/${encodeURIComponent(jobId)}`, {
+            method: 'GET',
+            cache: 'no-store',
+          });
+
+          // If a multi-instance deployment routed the poll to another instance without this job, fallback cleanly
+          if (pollRes.status === 404) {
+            return await runSyncFallback();
+          }
+
+          if (pollRes.status === 502 || pollRes.status === 503 || pollRes.status === 504 || pollRes.status === 429) {
+            consecutivePollErrors++;
+            if (consecutivePollErrors <= 6) {
+              await new Promise((resolve) => setTimeout(resolve, Math.min(4000, consecutivePollErrors * 1000)));
+              continue;
+            }
+            return {
+              ok: false,
+              status: pollRes.status,
+              error: `伺服器輪詢暫時忙碌 (${pollRes.status})，請稍後再試。`,
+              isAuthError: false,
+            };
+          }
+
+          const pollParsed = await parseApiResponse(pollRes);
+          if (!pollParsed.ok) {
+            consecutivePollErrors++;
+            if (consecutivePollErrors <= 4 && !pollParsed.isAuthError) {
+              continue;
+            }
+            return pollParsed;
+          }
+
+          consecutivePollErrors = 0;
+          const pollData = pollParsed.data;
+
+          if (pollData?.status === 'processing') {
+            if (pollData.stage) {
+              onStageUpdate?.(pollData.stage, pollData.elapsedSec);
+            }
+            continue;
+          }
+
+          if (pollData?.status === 'completed') {
+            return {
+              ok: true,
+              data: pollData.result,
+              status: 200,
+            };
+          }
+
+          if (pollData?.status === 'failed') {
+            return {
+              ok: false,
+              error: pollData.error || '語音轉錄失敗',
+              isAuthError: Boolean(pollData.isAuthError),
+              status: pollData.httpStatus || 500,
+            };
+          }
+        } catch (pollErr: any) {
+          consecutivePollErrors++;
+          if (consecutivePollErrors <= 6) {
+            await new Promise((resolve) => setTimeout(resolve, Math.min(4000, consecutivePollErrors * 1000)));
+            continue;
+          }
+          return {
+            ok: false,
+            error: pollErr?.message || '查詢轉錄進度時網路中斷，請稍後再試。',
+            isAuthError: false,
+          };
+        }
+      }
+
+      return {
+        ok: false,
+        status: 504,
+        error: '單一音訊片段轉錄等待逾時，請調小「音訊切割單位長度」後再試。',
+        isAuthError: false,
+      };
     } catch (err: any) {
       return {
         ok: false,
@@ -369,9 +694,9 @@ export default function App() {
         : []),
       {
         id: 'transcribe',
-        label: 'Gemini 語音辨識轉錄',
+        label: 'Gemini Transcribe 1 語音辨識與逐字時間軸對齊',
         status: 'waiting',
-        detail: '高精確度提取語音內容並生成時間軸 SRT 字幕',
+        detail: '以原生逐字時間戳直接組裝 SRT 字幕（必要時自動切換 Gemini 3.5 + VAD 備援）',
       },
       {
         id: 'summary',
@@ -434,6 +759,7 @@ export default function App() {
       let combinedTranscript = '';
       let finalSummary: any = null;
       let chunksMeta: AudioChunkMeta[] = [];
+      let usedEngine: string | undefined;
 
       // If over chunking threshold or large audio, slice audio into custom duration chunks (16kHz mono = ~5.7MB for 3min)
       if (shouldChunk) {
@@ -457,7 +783,7 @@ export default function App() {
           updateStep(
             'transcribe',
             'in_progress',
-            `Gemini 正在轉錄片段 ${i + 1} / ${slices.length} (時間戳: ${Math.round(slice.startSec)}s ~ ${Math.round(slice.endSec)}s)...`
+            `正在上傳並轉錄片段 ${i + 1} / ${slices.length} (時間戳: ${Math.round(slice.startSec)}s ~ ${Math.round(slice.endSec)}s)...`
           );
 
           // Pacing delay between chunk API calls to prevent 429 quota bursts
@@ -471,15 +797,22 @@ export default function App() {
 
           while (chunkAttempt < maxChunkAttempts) {
             chunkAttempt++;
-            apiResult = await safeApiPostAudio(slice.blob, {
-              mimeType: 'audio/wav',
-              languageHint,
-              offsetSeconds: slice.startSec,
-              audioDuration: slice.duration,
-              generateSummary: slices.length === 1 && generateSummary,
-              fileName,
-              customVocabulary,
-            });
+            apiResult = await safeApiPostAudio(
+              slice.blob,
+              {
+                mimeType: 'audio/wav',
+                languageHint,
+                offsetSeconds: slice.startSec,
+                audioDuration: slice.duration,
+                generateSummary: false,
+                fileName,
+                customVocabulary,
+              },
+              (stage, elapsedSec) => {
+                const timeHint = typeof elapsedSec === 'number' && elapsedSec > 0 ? ` (${elapsedSec}s)` : '';
+                updateStep('transcribe', 'in_progress', `片段 ${i + 1} / ${slices.length}：${stage}${timeHint}`);
+              }
+            );
 
             if (apiResult.ok) {
               break;
@@ -496,10 +829,14 @@ export default function App() {
 
             if (chunkAttempt < maxChunkAttempts) {
               const waitTime = chunkAttempt * 2000;
+              const retryReason =
+                apiResult.status === 429
+                  ? '遭遇速率限制'
+                  : `伺服器暫時回應異常 (${apiResult.status || '網路'})`;
               updateStep(
                 'transcribe',
                 'in_progress',
-                `片段 ${i + 1} 遭遇速率限制，將於 ${waitTime / 1000} 秒後自動重試 (第 ${chunkAttempt}/${maxChunkAttempts} 次)...`
+                `片段 ${i + 1} ${retryReason}，將於 ${waitTime / 1000} 秒後自動重試 (第 ${chunkAttempt}/${maxChunkAttempts} 次)...`
               );
               await new Promise((resolve) => setTimeout(resolve, waitTime));
             }
@@ -510,6 +847,9 @@ export default function App() {
           }
 
           const data = apiResult.data;
+          if (data.engineUsed) {
+            usedEngine = data.engineUsed;
+          }
           combinedTranscript += (combinedTranscript ? '\n\n' : '') + (data.fullTranscript || '');
 
           const remappedSegments = (data.segments || []).map((seg: any) => ({
@@ -533,78 +873,160 @@ export default function App() {
           }
         }
 
-        updateStep('transcribe', 'completed', `全體 ${slices.length} 個片段轉錄完成`);
+        const engineSummaryText =
+          usedEngine === 'gemini-transcribe-1'
+            ? 'Gemini Transcribe 1 原生逐字時間戳'
+            : usedEngine === 'gemini-3.5-transcribe-vad'
+            ? '備援引擎 Gemini 3.5 Transcribe + VAD 短窗'
+            : 'Gemini 語音引擎';
+        updateStep('transcribe', 'completed', `全體 ${slices.length} 個片段轉錄完成（${engineSummaryText}，共 ${allSegments.length} 條字幕）`);
       } else {
-        // Single chunk process with binary upload & audio optimization
-        updateStep('transcribe', 'in_progress', 'Gemini Transcribe 正在進行語音轉錄...');
+        // Single chunk process with binary upload, async polling & resilient retries
+        updateStep('transcribe', 'in_progress', 'Gemini Transcribe 1 正在進行語音轉錄與逐字時間戳對齊...');
         const optimized = await optimizeAudioFile(workingAudioFile);
 
-        const apiResult = await safeApiPostAudio(optimized.blob, {
-          mimeType: optimized.mimeType,
-          languageHint,
-          offsetSeconds: 0,
-          audioDuration: workingDuration,
-          generateSummary: true,
-          fileName,
-          customVocabulary,
-        });
+        let apiResult: any = null;
+        let singleAttempt = 0;
+        const maxSingleAttempts = 3;
 
-        if (!apiResult.ok) {
+        while (singleAttempt < maxSingleAttempts) {
+          singleAttempt++;
+          apiResult = await safeApiPostAudio(
+            optimized.blob,
+            {
+              mimeType: optimized.mimeType,
+              languageHint,
+              offsetSeconds: 0,
+              audioDuration: workingDuration,
+              generateSummary: false,
+              fileName,
+              customVocabulary,
+            },
+            (stage, elapsedSec) => {
+              const timeHint = typeof elapsedSec === 'number' && elapsedSec > 0 ? ` (${elapsedSec}s)` : '';
+              updateStep('transcribe', 'in_progress', `${stage}${timeHint}`);
+            }
+          );
+
+          if (apiResult.ok) {
+            break;
+          }
+
           if (apiResult.isAuthError) {
             setIsApiSettingsOpen(true);
+            throw new Error(apiResult.error || 'API 授權未通過');
           }
-          throw new Error(apiResult.error || '語音轉錄失敗');
+
+          if (apiResult.status === 413) {
+            throw new Error(apiResult.error || '音訊檔案超過上限');
+          }
+
+          if (singleAttempt < maxSingleAttempts) {
+            const waitTime = singleAttempt * 2000;
+            const retryReason =
+              apiResult.status === 429
+                ? '遭遇速率限制'
+                : `伺服器暫時回應異常 (${apiResult.status || '網路'})`;
+            updateStep(
+              'transcribe',
+              'in_progress',
+              `${retryReason}，將於 ${waitTime / 1000} 秒後自動重試 (第 ${singleAttempt}/${maxSingleAttempts} 次)...`
+            );
+            await new Promise((resolve) => setTimeout(resolve, waitTime));
+          }
+        }
+
+        if (!apiResult || !apiResult.ok) {
+          throw new Error(apiResult?.error || '語音轉錄失敗');
         }
 
         const data = apiResult.data;
+        usedEngine = data.engineUsed;
         combinedTranscript = data.fullTranscript || '';
         allSegments = data.segments || [];
         finalSummary = data.summary;
 
-        updateStep('transcribe', 'completed', `轉錄完成，產出 ${allSegments.length} 條 SRT 字幕句`);
+        const singleEngineLabel =
+          usedEngine === 'gemini-transcribe-1'
+            ? `Gemini Transcribe 1 原生逐字對齊${data.nativeWordCount ? `（${data.nativeWordCount} 詞）` : ''}`
+            : usedEngine === 'gemini-3.5-transcribe-vad'
+            ? '備援引擎 Gemini 3.5 Transcribe + VAD 短窗對齊'
+            : 'Gemini 語音引擎';
+        updateStep('transcribe', 'completed', `轉錄完成（${singleEngineLabel}），產出 ${allSegments.length} 條 SRT 字幕句`);
       }
 
-      // Step: Summary
+      // Step: Summary (always runs over the COMPLETE assembled timeline via async /api/summarize-job)
       stepIdx++;
       setCurrentStepIndex(stepIdx);
-      updateStep('summary', 'in_progress', 'AI 正在分析核心論點與章節標記...');
-
-      // Generate complete summary across ALL voice-aligned segments when chunked or missing
-      if (generateSummary && !finalSummary && (allSegments.length > 0 || combinedTranscript)) {
-        const sumResult = await safeApiPost('/api/summarize', {
-          transcript: combinedTranscript,
-          segments: allSegments,
-          customVocabulary,
-          fileName,
-        });
+      if (generateSummary && (allSegments.length > 0 || combinedTranscript)) {
+        updateStep('summary', 'in_progress', 'Gemini 4 Hydrogen 正在通篇分析核心論點、行動建議與時間軸章節...');
+        const sumResult = await safeApiPostSummary(
+          {
+            transcript: combinedTranscript,
+            segments: allSegments,
+            customVocabulary,
+            language: 'zh-TW',
+            fileName,
+          },
+          (stage, elapsedSec) => {
+            const timeHint = typeof elapsedSec === 'number' && elapsedSec > 0 ? ` (${elapsedSec}s)` : '';
+            updateStep('summary', 'in_progress', `${stage}${timeHint}`);
+          }
+        );
         if (sumResult.ok && sumResult.data?.summary) {
           finalSummary = sumResult.data.summary;
+          const modelLabel = sumResult.data.modelUsed ? `（${sumResult.data.modelUsed}）` : '';
+          updateStep('summary', 'completed', `AI 深度內容摘要與時間軸章節生成完成${modelLabel}`);
+        } else {
+          finalSummary = null;
+          updateStep(
+            'summary',
+            'completed',
+            `摘要模型暫時忙碌（${sumResult.error || '請稍後於專案頁點選「依最新字幕重新同步摘要」'}）`
+          );
         }
+      } else {
+        updateStep('summary', 'completed', generateSummary ? '無可分析的語音文字內容' : '已依設定略過 AI 摘要');
       }
-      updateStep('summary', 'completed', 'AI 內容摘要與時間軸章節生成完成');
 
-      // Step: Translation if requested
+      // Step: Translation if requested (batched async job queue)
       const translationsMap: Record<string, any> = {};
       if (targetTranslationLang) {
         stepIdx++;
         setCurrentStepIndex(stepIdx);
         const langObj = SUPPORTED_LANGUAGES.find((l) => l.code === targetTranslationLang);
-        updateStep('translate', 'in_progress', `正在翻譯為 ${langObj?.name || targetTranslationLang}...`);
+        const langName = langObj?.name || targetTranslationLang;
+        updateStep('translate', 'in_progress', `正在分批翻譯為 ${langName}（共 ${allSegments.length} 句）...`);
 
         try {
-          const transResult = await safeApiPost('/api/translate-subtitles', {
-            segments: allSegments,
-            targetLanguage: targetTranslationLang,
-            targetLanguageName: langObj?.name || targetTranslationLang,
-            fileName,
-          });
+          const transResult = await safeApiPostTranslation(
+            {
+              segments: allSegments,
+              targetLanguage: targetTranslationLang,
+              targetLanguageName: langName,
+              customVocabulary,
+              fileName,
+            },
+            (stage, elapsedSec) => {
+              const timeHint = typeof elapsedSec === 'number' && elapsedSec > 0 ? ` (${elapsedSec}s)` : '';
+              updateStep('translate', 'in_progress', `${stage}${timeHint}`);
+            }
+          );
 
           if (transResult.ok && transResult.data) {
             translationsMap[targetTranslationLang] = transResult.data;
-            updateStep('translate', 'completed', `已產出 ${langObj?.name} 字幕翻譯`);
+            const modelLabel = transResult.data.modelUsed ? `（${transResult.data.modelUsed}）` : '';
+            updateStep('translate', 'completed', `已產出 ${langName} 字幕翻譯${modelLabel}`);
+          } else {
+            updateStep(
+              'translate',
+              'completed',
+              `翻譯暫時未完成（${transResult.error || '可於專案翻譯分頁點擊重新翻譯'}）`
+            );
           }
         } catch (transErr) {
           console.warn('Initial translation warning:', transErr);
+          updateStep('translate', 'completed', '初始翻譯暫時略過，可於專案翻譯分頁重新觸發');
         }
       }
 
@@ -623,6 +1045,7 @@ export default function App() {
         chunkDurationMinutes: shouldChunk ? chunkDurationMinutes : undefined,
         chunksMeta: shouldChunk ? chunksMeta : undefined,
         sourceLanguage: languageHint,
+        transcriptionEngine: usedEngine,
         customVocabulary: customVocabulary && customVocabulary.length > 0 ? customVocabulary : undefined,
         fullTranscript: combinedTranscript,
         segments: allSegments,
@@ -756,7 +1179,7 @@ export default function App() {
       {/* Footer */}
       <footer className="border-t border-slate-900 bg-slate-950/80 py-6 text-center text-xs text-slate-500">
         <p>
-          AudioScribe & Subtitle Studio · Powered by Gemini 3.5 Transcribe & Gemini 4 Hydrogen · SRT / VTT / TXT / Markdown 匯出
+          AudioScribe & Subtitle Studio · Powered by Gemini Transcribe 1 (Backup: Gemini 3.5 Transcribe + VAD) & Gemini 4 Hydrogen · SRT / VTT / TXT / Markdown 匯出
         </p>
       </footer>
     </div>

@@ -1,31 +1,32 @@
 # AudioScribe & Subtitle Studio
 
-AudioScribe & Subtitle Studio 是一個以 React、Vite、Express 與 Google Gemini（**Gemini 3.5 Transcribe** + **Gemini 4 Hydrogen**）建立的瀏覽器語音轉錄與字幕工作室。它可以將音訊或影片轉成精準逐字稿、時間軸 SRT/VTT 字幕、AI 深度摘要與多語言翻譯，並提供**轉譯前自訂詞彙提示**與**轉譯後大語言模型錯字與字義修正**，支援匯出常見字幕及完整報告套件。
+AudioScribe & Subtitle Studio 是一個以 React、Vite、Express 與 Google Gemini（**Gemini Transcribe 1** 主引擎 ＋ **Gemini 3.5 Transcribe + VAD** 備援 ＋ **Gemini 4 Hydrogen**）建立的瀏覽器語音轉錄與字幕工作室。它可以將音訊或影片轉成精準逐字稿、時間軸 SRT/VTT 字幕、AI 深度摘要與多語言翻譯，並提供**轉譯前自訂詞彙提示**與**轉譯後大語言模型錯字與字義修正**，支援匯出常見字幕及完整報告套件。
 
 ## 核心功能
 
 - **多元音訊與視訊輸入**：支援上傳本機音檔、瀏覽器即時麥克風錄音（含波形視覺化）與內建範例音訊。
 - **MP4 / MOV 純音軌自動抽取**：支援 MP3、WAV、M4A、AAC、OGG、FLAC、WebM、MP4、MOV、M4V，影片檔案會先在瀏覽器剝離影像僅保留純音訊以大幅縮減體積。
 - **自訂音訊切割單位（0.5 ～ 15 分鐘）**：可自由挑選預設分段（1 / 2 / 3 / 5 / 10 / 15 分鐘）或自訂分鐘數，系統採用原始二進位上傳（`application/octet-stream`）與自適應單聲道 WAV 採樣率（16kHz / 12kHz / 8kHz），確保單段皆低於 14.4 MB，徹底避免 `413 Request Entity Too Large` 錯誤並無縫對齊時間軸。
-- **波形語音偵測（VAD）短窗對齊引擎**：後端對 16-bit PCM WAV 執行 25ms 自適應能量波形偵測（動態底噪＋雙門檻遲滯），自動剔除開頭、結尾與中段長靜音（≥1.8 秒），並將有效人聲無損切割為最長 32 秒的樣本級精準短窗，逐窗送交 **Gemini 3.5 Transcribe** 轉錄與 **Gemini 4 Hydrogen** 多模態聽聲對齊，最後強制貼合 VAD 人聲邊界，徹底杜絕開頭與中段時間軸累積飄移；瀏覽器端長檔分段亦會自動尋找自然靜音谷底切割避免截斷字詞。
-- **轉譯前自訂詞彙／專有名詞詞庫**：在開始轉譯前可預先輸入專有名詞、人名、英文縮寫或「`誤聽詞 => 正確詞`」對照表（自動記憶於本機），直接注入語音轉錄提示詞，讓輸出貼近實際領域內容。
+- **Gemini Transcribe 1 原生逐字時間軸主引擎**：Google AI Studio 模式下優先透過 `v1beta` Interactions API 呼叫 **`gemini-transcribe-1`**（啟用 `verbatim` 模式、逐字時間戳 `timestamp_granularities: ['word']`、15 分鐘內說話者分離 `diarization_mode: 'speaker'` 與原生最高 1,000 筆 `custom_vocabulary` 詞庫），單次請求即可取得每個詞彙的毫秒級起訖時間，直接於後端組裝自然斷句的廣播級 SRT 字幕，徹底消除開頭與中段累積飄移並大幅減少 API 呼叫次數。
+- **波形語音偵測（VAD）短窗對齊備援引擎**：完整保留既有 PCM16 WAV 25ms 動態底噪／雙門檻遲滯 VAD 短窗切割管線（自動排除 ≥1.8 秒靜音並將有效人聲打包為 ≤32 秒樣本級短窗），逐窗送交 **Gemini 3.5 Transcribe**（或 Agent Platform 的 `gemini-3.5-transcribe-preview`）與 **Gemini 4 Hydrogen** 多模態聽聲對齊並貼合人聲邊界；當主引擎暫時不可用、未回傳逐字時間戳或切換至 Agent Platform 模式時自動無縫接手。
+- **轉譯前自訂詞彙／專有名詞詞庫**：在開始轉譯前可預先輸入專有名詞、人名、英文縮寫或「`誤聽詞 => 正確詞`」對照表（自動記憶於本機），主引擎原生注入 `custom_vocabulary` 並支援確定性詞彙替換，備援引擎則注入轉錄提示詞。
 - **轉譯後 AI 錯字與字義修正工作室**：支援將逐字稿與字幕送交預設的 **Gemini 4 Hydrogen** 大語言模型進行三種模式校對（錯別字與同音誤聽、錯字＋字義流暢優化、專有名詞詞庫嚴格對齊），提供逐句 Diff 差異對照、音訊跳轉核對原聲、勾選式套用與**一鍵還原至校對前版本**。
 - **雙平台獨立金鑰與端點管理**：
-  - **Google AI Studio**：嚴格限定使用 `https://generativelanguage.googleapis.com/v1beta` 主端點，採用 `gemini-3.5-transcribe`。
-  - **Agent Platform / Vertex AI**：支援 API Key 直連模式（Express Mode），僅輸入 API Key 即可連線至官方 `aiplatform.googleapis.com`（GCP Project ID 與合法部署區域皆收合於選填進階選項），採用 `gemini-3.5-transcribe-preview`。
+  - **Google AI Studio**：嚴格限定使用 `https://generativelanguage.googleapis.com/v1beta` 主端點，優先採用 `gemini-transcribe-1`（Interactions API），自動備援 `gemini-3.5-transcribe` + VAD 短窗管線。
+  - **Agent Platform / Vertex AI**：支援 API Key 直連模式（Express Mode），僅輸入 API Key 即可連線至官方 `aiplatform.googleapis.com`（GCP Project ID 與合法部署區域皆收合於選填進階選項），採用 `gemini-3.5-transcribe-preview` + VAD 短窗管線。
   - Google AI Studio 與 Agent Platform 的 API Key 完全分開儲存，且不做金鑰前綴猜測（全面相容 `AQ...` 與各類金鑰格式）。
-- **智慧模型降級機制（Waterfall Cascade）**：文字校對、AI 摘要、多語言翻譯與轉錄備援預設優先使用 **`gemini-4-hydrogen`**，若遇到配額上限（429）或暫時性錯誤，依序自動降級至 `gemini-3.8-flash` → `gemini-3.7-flash` → `gemini-3.5-flash`。
-- **多語言翻譯與多元匯出**：支援翻譯成繁體中文、簡體中文、英文、日文、韓文、西班牙文、法文、德文、越南文、印尼文（含繁體正體轉換），並支援單一或一鍵打包匯出 SRT、雙語 SRT、WebVTT、TXT、Markdown、JSON 與 ZIP。
+- **智慧 5 層模型降級與節流復原機制（Waterfall Cascade）**：文字校對、AI 摘要、多語言翻譯與轉錄備援預設優先使用 **`gemini-4-hydrogen`**，若遇到配額上限（429）或高負載（503），依序自動降級至 `gemini-3.8-flash` → `gemini-3.7-flash` → `gemini-3.5-flash` → **`gemini-3.5-flash-lite`**（超低延遲保底）；末層遇到暫時性 503/429 會自動進行退避重試與配額視窗冷卻輪替，不輕易中斷長任務。
+- **非同步分批上下文多語言翻譯與多元匯出**：支援翻譯成繁體中文（含正體轉換）、簡體中文、英文、日文、韓文、西班牙文、法文、德文、越南文、印尼文；長影片採每批 90 句精簡格式、前後文連貫與自訂詞庫提示循序節流翻譯並於介面顯示即時批次進度條，並支援單一或一鍵打包匯出 SRT、雙語 SRT、WebVTT、TXT、Markdown、JSON 與 ZIP。
 - **本機離線專案保存**：專案資料與音訊快取儲存在瀏覽器 IndexedDB（不支援時自動退回 localStorage）。
 
 ## 模型配置總覽
 
-| 任務類型 | Google AI Studio (`v1beta`) | Agent Platform (`aiplatform`) | 配額滿自動降級順序 |
+| 任務類型 | Google AI Studio (`v1beta`) | Agent Platform (`aiplatform`) | 備援／配額滿自動降級順序 |
 | --- | --- | --- | --- |
-| 語音轉錄主模型 | `gemini-3.5-transcribe` | `gemini-3.5-transcribe-preview` | 轉入下方預設 LLM 降級鏈 |
-| 錯字與字義修正（預設 LLM） | `gemini-4-hydrogen` | `gemini-4-hydrogen` | `gemini-3.8-flash` → `gemini-3.7-flash` → `gemini-3.5-flash` |
-| AI 摘要與章節分析 | `gemini-4-hydrogen` | `gemini-4-hydrogen` | `gemini-3.8-flash` → `gemini-3.7-flash` → `gemini-3.5-flash` |
-| 多語言字幕翻譯 | `gemini-4-hydrogen` | `gemini-4-hydrogen` | `gemini-3.8-flash` → `gemini-3.7-flash` → `gemini-3.5-flash` |
+| 語音轉錄主引擎 | `gemini-transcribe-1`（Interactions API 原生逐字時間戳） | `gemini-3.5-transcribe-preview` + VAD 短窗 | 自動切換 `gemini-3.5-transcribe` + VAD 短窗 → 預設 LLM 降級鏈 |
+| 錯字與字義修正（預設 LLM） | `gemini-4-hydrogen` | `gemini-4-hydrogen` | `gemini-3.8-flash` → `gemini-3.7-flash` → `gemini-3.5-flash` → `gemini-3.5-flash-lite` |
+| AI 摘要與章節分析 | `gemini-4-hydrogen` | `gemini-4-hydrogen` | `gemini-3.8-flash` → `gemini-3.7-flash` → `gemini-3.5-flash` → `gemini-3.5-flash-lite` |
+| 多語言字幕翻譯 | `gemini-4-hydrogen` | `gemini-4-hydrogen` | `gemini-3.8-flash` → `gemini-3.7-flash` → `gemini-3.5-flash` → `gemini-3.5-flash-lite` |
 
 ## 技術架構
 
@@ -134,10 +135,16 @@ gcloud run services proxy audioscribe --region asia-east1
 | 方法 | 路徑 | 用途 |
 | --- | --- | --- |
 | `GET` | `/api/health` | 健康檢查 |
-| `POST` | `/api/transcribe` | 轉錄音訊並產生字幕與摘要（支援 `application/octet-stream` 原始二進位上傳與 JSON，支援 `x-custom-vocabulary` 詞庫標頭） |
+| `POST` | `/api/transcribe-job` | 非同步提交音訊轉錄任務（立即回傳 `202 Accepted` 與 `jobId`，防止長音檔或備援流程觸發反向代理 502/504 逾時） |
+| `GET` | `/api/transcribe-job/:jobId` | 輪詢非同步轉錄任務的即時階段狀態與最終字幕／摘要結果 |
+| `POST` | `/api/transcribe` | 同步轉錄音訊並產生字幕與摘要（向下相容；支援 `application/octet-stream` 原始二進位上傳與 JSON，支援 `x-custom-vocabulary` 詞庫標頭） |
 | `POST` | `/api/proofread` | 以預設 `gemini-4-hydrogen`（具自動降級機制）進行錯字、同音誤聽、專有名詞與字義修正並回傳結構化 Diff |
-| `POST` | `/api/translate-subtitles` | 翻譯字幕 segments（預設 `gemini-4-hydrogen`） |
-| `POST` | `/api/summarize` | 重新產生或深度萃取摘要與章節（預設 `gemini-4-hydrogen`） |
+| `POST` | `/api/translate-job` | 非同步提交分批多語言字幕翻譯任務（每批 90 句含上下文連貫、詞庫提示與 503/429 節流冷卻重試，立即回傳 `202 Accepted` 與 `jobId`） |
+| `GET` | `/api/translate-job/:jobId` | 輪詢非同步翻譯任務的即時批次進度與最終譯文字幕 |
+| `POST` | `/api/translate-subtitles` | 同步分批翻譯字幕 segments（向下相容；預設 `gemini-4-hydrogen` 並具 5 層自動降級與遞迴切半重試） |
+| `POST` | `/api/summarize-job` | 非同步提交 AI 深度內容摘要與章節分析任務（立即回傳 `202 Accepted` 與 `jobId`，避免上游高負載降級時觸發反向代理逾時） |
+| `GET` | `/api/summarize-job/:jobId` | 輪詢非同步摘要任務的即時模型切換進度與最終結構化摘要結果 |
+| `POST` | `/api/summarize` | 同步重新產生或深度萃取摘要與章節（向下相容；預設 `gemini-4-hydrogen` 並具 5 層自動降級至 `gemini-3.5-flash-lite`） |
 | `POST` | `/api/sample-audio` | 產生或取得範例音訊 |
 | `POST` | `/api/validate-key` | 驗證金鑰與目標端點連線健康度與延遲 |
 
@@ -149,7 +156,7 @@ gcloud run services proxy audioscribe --region asia-east1
 - 預設環境變數金鑰只在伺服器端讀取；使用者在設定視窗輸入的各平台自訂金鑰會儲存在瀏覽器 localStorage，請只在受信任的裝置使用。
 - 音訊、逐字稿、詞庫與請求會送往所選 Google AI Studio 或 Vertex AI / Agent Platform 端點；請確認符合你的資料保護要求。
 - 此專案沒有內建登入、使用者隔離或伺服器端資料庫；不要將服務公開給未驗證的使用者。
-- **自訂端點風險**：API 請求可透過 `x-custom-endpoint` 指定 Agent Platform 端點；若請求未提供自己的 API Key，伺服器可能改用 `GEMINI_API_KEY` 環境變數。不要讓不受信任的使用者呼叫配置了伺服器端金鑰的服務；公開服務前，應限制端點為管理者設定的可信任清單，且不可將伺服器金鑰轉送至請求者指定的主機。
+- **官方端點鎖定與伺服器金鑰保護**：所有後端 SDK 連線皆嚴格鎖定於 Google 官方端點（`generativelanguage.googleapis.com/v1beta` 與官方 `aiplatform.googleapis.com`，不接受外部覆寫自訂代理主機）。若請求未提供自訂 API Key，伺服器會改用環境變數 `GEMINI_API_KEY`，因此請勿讓不受信任的使用者直接呼叫已設定伺服器端金鑰的公開服務。
 - 對外提供服務前，還需設置身份驗證、HTTPS、適當的來源存取控制與速率限制。
 
 ## 儲存與清除
@@ -162,9 +169,19 @@ gcloud run services proxy audioscribe --region asia-east1
 - **413 Entity Too Large**：系統已改採原始二進位上傳與自適應 WAV 採樣率（單段 ≤ 14.4 MB）；若外部反向代理限制更嚴格，請將「音訊切割單位長度」調小（建議 3～5 分鐘）。
 - **無法讀取音訊/影片**：改用瀏覽器原生支援的格式（例如 MP3、WAV、WebM），或先轉檔。
 - **麥克風無法使用**：允許瀏覽器麥克風權限；除 localhost 外通常需要 HTTPS。
-- **摘要、校對或翻譯遭遇配額限制**：系統會自動對暫時性 429/503 錯誤重試並依序降級模型（`gemini-4-hydrogen` → `gemini-3.8-flash` → `gemini-3.7-flash` → `gemini-3.5-flash`）。
+- **摘要、校對或翻譯遭遇配額限制或 503 高負載**：系統已內建 5 層自動降級（`gemini-4-hydrogen` → `gemini-3.8-flash` → `gemini-3.7-flash` → `gemini-3.5-flash` → `gemini-3.5-flash-lite`）、末層退避重試與 429 12 秒冷卻輪替續傳，並透過非同步任務佇列避免反向代理逾時；若所有模型同時額滿，稍候 1 分鐘再點選重試即可。
 
 ## 更新日誌 (Changelog)
+
+### 2026-12-16 — 升級 `gemini-transcribe-1` 為主轉錄與時間軸引擎（保留 `gemini-3.5-transcribe` + VAD 短窗備援）
+- **導入 `gemini-transcribe-1` 原生逐字時間軸主引擎**：
+  - 於後端 `POST /api/transcribe` 優先透過 Google AI Studio `v1beta` Interactions API（`ai.interactions.create`）呼叫 `gemini-transcribe-1`，配置 `verbatim` 模式、`timestamp_granularities: ['word']`、15 分鐘內自動啟用 `diarization_mode: 'speaker'`（遇到不支援自動退回不含說話者分離重試）與原生最高 1,000 筆 `custom_vocabulary` 詞庫（自動拆解 `誤聽詞 => 正確詞` 格式並套用確定性詞彙替換）。
+  - 新增 `extractWordsFromInteraction` 與 `assembleSrtSegmentsFromWords`：直接解析 `word_info` 毫秒級 `start_offset` / `end_offset` 與 UTF-8 區段索引，依說話者切換、自然語音停頓、中英句尾標點與可讀字寬直接組裝零飄移 SRT 字幕，單段音訊僅需 1 次轉錄呼叫即可完成，徹底消除中段累積飄移並大幅減少 API 呼叫次數。
+- **保留 `gemini-3.5-transcribe` + PCM16 VAD 短窗對齊管線為自動備援**：當主引擎遇到配額／暫時性異常、未回傳逐字時間戳或使用者切換至 Agent Platform 模式時，無縫切換至既有波形 VAD 短窗管線，並回傳 `engineUsed` 與 `nativeWordCount` 供前端進度與專案狀態記錄。
+- **修復長音檔轉錄 HTTP 502 Bad Gateway 與暫時性 503 雜訊**：新增非同步轉錄任務佇列（`POST /api/transcribe-job` 立即回傳 `202 Accepted` ＋ `GET /api/transcribe-job/:jobId` 即時輪詢進度與結果），避免長時間佔用單一 HTTP 連線觸發反向代理逾時；同時於 `server.ts` 調整 Node HTTP `keepAliveTimeout`（65s）／`headersTimeout`（70s）消除 Cloud Run GFE 連線復用競態、為 `gemini-transcribe-1` 加入 120 秒逾時保護與 3 次抖動退避重試（將已妥善處理的重試紀錄調整為一般資訊日誌避免誤報錯誤），並修正中文字幕寬度計算避免單字誤斷句。
+- **修復分段轉錄摘要誤輸出預設佔位文字與高負載逾時問題**：將分段與單段轉錄階段統一與 AI 摘要解耦（移除未生成摘要時的預設佔位文案），新增非同步摘要任務端點（`POST /api/summarize-job` ＋ `GET /api/summarize-job/:jobId`）即時回報模型切換進度並避免反向代理逾時；同時於智慧降級鏈末端加入超低延遲保底模型 **`gemini-3.5-flash-lite`**（搭配 `ThinkingLevel.MINIMAL`），即使主模型暫時遇到 503 高需求尖峰也能於數秒內穩定完成繁體中文深度摘要與章節分析。
+- **重構長影片多語言字幕翻譯引擎（分批上下文翻譯＋非同步進度條＋503/429 節流保底）**：將 `POST /api/translate-subtitles` 重構為每批 90 句的精簡行格式上下文連貫分批翻譯管線（循序 1 秒節流發送避免 RPM 突波），搭配 `ThinkingLevel.LOW`（降級至 `gemini-3.5-flash-lite` 自動採 `MINIMAL`）、自訂詞庫注入、首批鎖定健康模型（Sticky Model）、末層 503 退避重試與 429 12 秒冷卻跨模型輪替援救、解析異常批次自動遞迴對半切分重試，並新增非同步任務端點（`POST /api/translate-job` ＋ `GET /api/translate-job/:jobId`）於前端顯示即時批次進度條，同時徹底移除失敗時硬加上 `[語言名稱] 原文` 的假譯文佔位邏輯。
+- **同步更新前端介面與文件**：更新平台狀態列、API 設定視窗、上傳頁標示、非同步轉錄／摘要／翻譯即時階段進度與單段／分段重試機制，並同步更新 `README.md`。
 
 ### 2026-12 — 重構波形語音偵測（VAD）短窗對齊引擎、安全性強化、自訂詞庫與 Gemini 4 Hydrogen 預設模型
 - **重構核心音訊轉錄與人聲時間軸對齊架構**：

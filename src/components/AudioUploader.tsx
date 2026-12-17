@@ -416,7 +416,7 @@ export const AudioUploader: React.FC<AudioUploaderProps> = ({
           <div>
             <div className="inline-flex items-center space-x-2 px-3 py-1 rounded-full bg-indigo-500/20 border border-indigo-500/30 text-indigo-300 text-xs font-semibold mb-2">
               <Sparkles className="w-3.5 h-3.5" />
-              <span>Gemini 3.5 Transcribe 智能多模態語音核心</span>
+              <span>Gemini Transcribe 1 原生逐字時間軸核心（3.5 + VAD 備援）</span>
             </div>
             <h1 className="text-2xl font-bold text-white tracking-tight">
               新增語音轉錄與 SRT 字幕專案

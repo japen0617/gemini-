@@ -30,7 +30,7 @@ interface ApiSettingsModalProps {
 }
 
 const GCP_REGIONS = [
-  { id: 'global', name: 'global (全球統一端點 - 推薦 / Gemini 3.5 Transcribe)' },
+  { id: 'global', name: 'global (全球統一端點 - 推薦 / Gemini 3.5 Transcribe Preview + VAD)' },
   { id: 'us-central1', name: 'us-central1 (愛荷華)' },
   { id: 'asia-east1', name: 'asia-east1 (台灣彰化)' },
   { id: 'asia-northeast1', name: 'asia-northeast1 (日本東京)' },
@@ -87,9 +87,9 @@ export const ApiSettingsModal: React.FC<ApiSettingsModalProps> = ({
   // Compute live preview URL based on user platform requirements
   const getPreviewEndpoint = () => {
     if (selectedPlatform === 'gemini_api') {
-      // User mandate: 我選擇AI studio 的時候就只能使用 https://generativelanguage.googleapis.com/v1beta 這個端點為主
-      // Model mandate: 模型選擇用 Gemini 3.5 Transcribe
-      return 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-transcribe:generateContent';
+      // User mandate: Google AI Studio strictly uses https://generativelanguage.googleapis.com/v1beta
+      // Primary: gemini-transcribe-1 via Interactions API (Backup: gemini-3.5-transcribe + VAD)
+      return 'https://generativelanguage.googleapis.com/v1beta/interactions (gemini-transcribe-1)';
     }
     if (selectedPlatform === 'agent_platform') {
       if (gcpProjectId.trim()) {
@@ -298,10 +298,10 @@ export const ApiSettingsModal: React.FC<ApiSettingsModalProps> = ({
                 </div>
                 <span className="text-xs font-bold">Google AI Studio</span>
                 <span className="text-[10px] text-indigo-300 font-mono mt-0.5 leading-tight">
-                  Gemini 3.5 Transcribe
+                  Gemini Transcribe 1 (主引擎)
                 </span>
                 <span className="text-[9px] text-slate-400 mt-0.5">
-                  v1beta 專屬端點 (支援所有金鑰格式)
+                  v1beta 原生逐字時間戳 · 3.5+VAD 備援
                 </span>
               </button>
 
@@ -327,7 +327,7 @@ export const ApiSettingsModal: React.FC<ApiSettingsModalProps> = ({
                 </div>
                 <span className="text-xs font-bold">Agent Platform</span>
                 <span className="text-[10px] text-purple-300 font-mono mt-0.5 leading-tight">
-                  Gemini 3.5 Transcribe
+                  Gemini 3.5 Transcribe + VAD
                 </span>
                 <span className="text-[9px] text-slate-400 mt-0.5">
                   Vertex 全球端點 (支援所有金鑰格式)
@@ -367,38 +367,40 @@ export const ApiSettingsModal: React.FC<ApiSettingsModalProps> = ({
                   />
                 </div>
 
-                {/* Google AI Studio Gemini 3.5 Transcribe Info Card */}
+                {/* Google AI Studio Gemini Transcribe 1 Info Card */}
                 <div className="p-3.5 rounded-xl bg-indigo-950/40 border border-indigo-500/40 space-y-2 text-xs">
                   <div className="flex items-center justify-between">
                     <span className="font-bold text-indigo-200 flex items-center space-x-1.5">
                       <Sparkles className="w-4 h-4 text-indigo-400" />
-                      <span>核心模型：Gemini 3.5 Transcribe</span>
+                      <span>主引擎：Gemini Transcribe 1（備援 3.5 + VAD）</span>
                     </span>
                     <span className="text-[10px] px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 font-mono border border-indigo-500/30">
-                      gemini-3.5-transcribe
+                      gemini-transcribe-1
                     </span>
                   </div>
                   <p className="text-[11px] text-indigo-200/90 leading-relaxed">
-                    在 Google AI Studio 平台模式下，系統一律嚴格限定連線至 <strong className="text-cyan-300 font-mono">https://generativelanguage.googleapis.com/v1beta</strong> 端點；語音轉錄採用 <strong className="text-white">Gemini 3.5 Transcribe</strong>，文字校對／摘要／翻譯預設採用 <strong className="text-cyan-300">Gemini 4 Hydrogen</strong>（配額滿時自動降級至 3.8 / 3.7 / 3.5 Flash）。
+                    在 Google AI Studio 平台模式下，系統嚴格限定連線至 <strong className="text-cyan-300 font-mono">https://generativelanguage.googleapis.com/v1beta</strong>；主轉錄引擎採用 <strong className="text-white">Gemini Transcribe 1</strong> 直接輸出原生逐字時間戳、說話者分離與自訂詞庫，並保留 <strong className="text-indigo-200">Gemini 3.5 Transcribe + VAD 短窗</strong>作自動備援；文字校對／摘要／翻譯預設採用 <strong className="text-cyan-300">Gemini 4 Hydrogen</strong>。
                   </p>
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1 font-mono text-[10px]">
                     <div className="bg-slate-900/80 p-2 rounded-lg border border-indigo-500/20">
-                      <span className="text-slate-400 block text-[9px] font-sans">模型代號</span>
-                      <span className="text-indigo-300 font-semibold truncate block" title="gemini-3.5-transcribe">
-                        gemini-3.5-transcribe
+                      <span className="text-slate-400 block text-[9px] font-sans">主轉錄模型</span>
+                      <span className="text-indigo-300 font-semibold truncate block" title="gemini-transcribe-1">
+                        gemini-transcribe-1
                       </span>
+                    </div>
+                    <div className="bg-slate-900/80 p-2 rounded-lg border border-indigo-500/20">
+                      <span className="text-slate-400 block text-[9px] font-sans">自動備援</span>
+                      <span className="text-indigo-300 font-semibold truncate block" title="gemini-3.5-transcribe + VAD">
+                        3.5 + VAD 短窗
+                      </span>
+                    </div>
+                    <div className="bg-slate-900/80 p-2 rounded-lg border border-indigo-500/20">
+                      <span className="text-slate-400 block text-[9px] font-sans">原生時間戳</span>
+                      <span className="text-indigo-300 font-semibold">逐字級 (Word)</span>
                     </div>
                     <div className="bg-slate-900/80 p-2 rounded-lg border border-indigo-500/20">
                       <span className="text-slate-400 block text-[9px] font-sans">強制端點</span>
                       <span className="text-indigo-300 font-semibold">v1beta 主端點</span>
-                    </div>
-                    <div className="bg-slate-900/80 p-2 rounded-lg border border-indigo-500/20">
-                      <span className="text-slate-400 block text-[9px] font-sans">音訊時長</span>
-                      <span className="text-indigo-300 font-semibold">15 分鐘完整音訊</span>
-                    </div>
-                    <div className="bg-slate-900/80 p-2 rounded-lg border border-indigo-500/20">
-                      <span className="text-slate-400 block text-[9px] font-sans">金鑰相容</span>
-                      <span className="text-indigo-300 font-semibold">通用 (AQ.../任何格式)</span>
                     </div>
                   </div>
                 </div>

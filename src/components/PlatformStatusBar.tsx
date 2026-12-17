@@ -118,7 +118,7 @@ export const PlatformStatusBar: React.FC<PlatformStatusBarProps> = ({
                 {isVertex ? 'Agent Platform' : 'Google AI Studio'}
               </span>
 
-              {/* Active Model Pill - strictly Gemini 3.5 Transcribe */}
+              {/* Active Model Pill */}
               <span
                 className={`inline-flex items-center space-x-1 text-[11px] font-mono px-2 py-0.5 rounded-full border ${
                   isVertex
@@ -129,8 +129,8 @@ export const PlatformStatusBar: React.FC<PlatformStatusBarProps> = ({
                 <Sparkles className="w-3 h-3 text-cyan-400" />
                 <span>
                   {isVertex
-                    ? 'Gemini 3.5 Transcribe Preview (15分音訊 / global)'
-                    : 'Gemini 3.5 Transcribe (v1beta 端點)'}
+                    ? 'Gemini 3.5 Transcribe Preview + VAD (global)'
+                    : 'Gemini Transcribe 1 (v1beta · 3.5+VAD 備援)'}
                 </span>
               </span>
 
